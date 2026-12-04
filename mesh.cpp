@@ -1768,6 +1768,20 @@ static void mesh_check_parent_staleness(uint32_t now)
                 parent_evicted = true;
             }
             memset(n, 0, sizeof(*n));
+            continue;
+        }
+        /* Silence itself is bad news, not neutral: a link_cost last updated
+         * from an actually-received frame stays frozen at whatever it was,
+         * however long ago that was -- there is no "sample" to average in
+         * while nothing arrives, so a degrading-to-out-of-range neighbour
+         * keeps reporting its last-known-good cost right up until the
+         * eviction cliff above deletes it outright. Once it has missed its
+         * very next expected beacon, treat it as suspect: clamp to the worst
+         * band so routing and topology reports both reflect "unconfirmed",
+         * instead of silently trusting a stale good reading for the whole
+         * remaining ~1.5x gap to outright eviction. */
+        if ((uint32_t)(now - n->last_ms) > next1) {
+            n->link_cost = MESH_LINK_COST_WORST;
         }
     }
 
@@ -1800,21 +1814,26 @@ static void mesh_check_parent_staleness(uint32_t now)
 
 /* Emit this node's beacon: only routable nodes (root, or a node with a
  * parent) advertise, so advertised costs are always meaningful.  The 1-byte
- * payload packs the root epoch (3 bits) over the path cost (5 bits). */
+ * payload packs the root epoch (3 bits) over the path cost's low 5 bits;
+ * cost's 6th bit rides in the header's `dst`, which a broadcast beacon never
+ * otherwise uses (nothing reads `h->dst` for a MESH_TYPE_BEACON frame) --
+ * free extra headroom with no payload growth, no extra airtime. */
 static void mesh_emit_beacon(void)
 {
     uint8_t payload[MESH_BEACON_LEN];
 
     if (mesh_is_root()) {
         payload[0] = (uint8_t)((s_boot_epoch & 0x07) << 5);     /* cost 0 */
-        mesh_send_broadcast(MESH_TYPE_BEACON, 0, payload, MESH_BEACON_LEN);
+        mesh_send_flood(MESH_TYPE_BEACON, 0, 0, payload, MESH_BEACON_LEN);
         return;
     }
     if (s_route.parent_addr != MESH_ADDR_NONE) {
+        uint8_t cost_hi = (uint8_t)((s_route.self_cost >> 5) & 0x01);
+
         payload[0] = (uint8_t)(((s_root_epoch & 0x07) << 5) |
                                (s_route.self_cost & 0x1F));
-        mesh_send_broadcast(MESH_TYPE_BEACON, s_route.self_hops, payload,
-                            MESH_BEACON_LEN);
+        mesh_send_flood(MESH_TYPE_BEACON, cost_hi, s_route.self_hops, payload,
+                        MESH_BEACON_LEN);
     }
 }
 
@@ -1860,7 +1879,9 @@ static void mesh_rx_beacon(const mesh_header_t *h, const uint8_t *payload, uint8
         n->addr = h->src;
     }
     mesh_note_link_quality(n, s_rx_snr, s_rx_rssi, now);
-    n->cost      = (uint8_t)(payload[0] & 0x1F);
+    /* Low 5 bits from the payload, 6th bit smuggled in the otherwise-unused
+     * header `dst` -- see mesh_emit_beacon(). */
+    n->cost      = (uint8_t)((payload[0] & 0x1F) | ((h->dst & 0x01) << 5));
     n->hops      = h->hops;
     if (n->last_ms != 0) {
         uint32_t delta = now - n->last_ms;

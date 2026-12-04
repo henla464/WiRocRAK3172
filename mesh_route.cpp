@@ -18,19 +18,21 @@ static int16_t mesh_route_snr_floor_x10(uint8_t sf)
     }
 }
 
-/* Cost = f(margin over the SF's demod floor).  Thresholds 12.5/7.5/2.5 dB map
- * to the classic >= +5 / 0 / -5 dB at SF7 and shift by +/- the floor elsewhere. */
+/* Cost = f(margin over the SF's demod floor), in 2.5 dB steps. */
 uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf)
 {
     int32_t margin = (int32_t)snr_x10 - (int32_t)mesh_route_snr_floor_x10(sf);
 
     /* The SX126x SNR report saturates near +8 dB.  At SF5 (floor -2.5 dB) the
-     * 12.5 dB margin of the top band is therefore unmeasurable, so the meter's
-     * ceiling itself has to count as the top band. */
-    if (margin >= 125 || snr_x10 >= 70) return 1;
-    if (margin >= 75)  return 2;        /* >=  7.5 dB margin : fair  */
-    if (margin >= 25)  return 3;        /* >=  2.5 dB margin : poor  */
-    return 6;                           /* below floor       : avoid */
+     * 12.5 dB margin of the top band is therefore unmeasurable, so the
+     * meter's ceiling itself has to count as the top band. */
+    if (margin >= 125 || snr_x10 >= 80) return 1;  /* >= 12.5 dB margin */
+    if (margin >= 100) return 2;                   /* >= 10.0 dB margin */
+    if (margin >= 75)  return 3;                   /* >=  7.5 dB margin */
+    if (margin >= 50)  return 4;                   /* >=  5.0 dB margin */
+    if (margin >= 25)  return 5;                   /* >=  2.5 dB margin */
+    if (margin >= 0)   return 6;                   /* at the floor      */
+    return MESH_LINK_COST_WORST;                   /* below floor: avoid */
 }
 
 static void mesh_route_clear(mesh_route_t *r)

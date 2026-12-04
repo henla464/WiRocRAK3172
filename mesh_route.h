@@ -40,6 +40,11 @@ typedef struct {
     uint8_t self_hops;      /* our hop-count to the root                    */
 } mesh_route_t;
 
+/* The worst/"avoid" band: below the demodulation floor, or a neighbour gone
+ * quiet long enough to be suspect (see mesh_check_parent_staleness()) but not
+ * yet stale enough to evict outright. */
+#define MESH_LINK_COST_WORST    9
+
 /* Map a smoothed SNR (0.1 dB units) to a small integer link cost, given the
  * active spreading factor `sf` (its demodulation floor sets the reference).
  * At SF7 this reproduces the fixed >= +5 / 0 / -5 dB thresholds. */

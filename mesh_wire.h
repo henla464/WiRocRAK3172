@@ -16,7 +16,10 @@
  *                     its true one-hop neighbour regardless of how many
  *                     hops `src` is actually from it.
  *     4   src        source 4-bit address (logical origin, see above)
- *     4   dst        destination 4-bit address
+ *     4   dst        destination 4-bit address; a beacon is always a
+ *                     broadcast and never uses this, so it repurposes bit 0
+ *                     as the 6th bit of its payload-carried path cost
+ *                     (see mesh_emit_beacon()/mesh_rx_beacon() in mesh.cpp)
  *     3   hops       beacon: hop-count to root; data: TTL
  *     5   seq        dedup key (src,seq)
  *
