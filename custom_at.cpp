@@ -1671,8 +1671,14 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
     // layer (validate, dedup, route, and deliver uplink payloads to the host).
     if (mesh_is_enabled())
     {
-        mesh_handle_rx(recv_data_pkg.Buffer, recv_data_pkg.BufferSize,
-                       recv_data_pkg.Rssi, recv_data_pkg.Snr);
+        /* OnRxError (CRC fail) and OnRxTimeout call this same callback with
+         * Buffer/BufferSize left untouched from the last successful RxDone --
+         * without this guard, every CRC error replays the previous good frame
+         * into mesh_handle_rx as if freshly received. */
+        if (recv_data_pkg.Status == LORA_P2P_RXDONE) {
+            mesh_handle_rx(recv_data_pkg.Buffer, recv_data_pkg.BufferSize,
+                           recv_data_pkg.Rssi, recv_data_pkg.Snr);
+        }
         arm_one_shot(RAK_TIMER_0, turn_off_receive_led, 150);
         return;
     }
