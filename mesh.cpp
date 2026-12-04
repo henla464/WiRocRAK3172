@@ -308,6 +308,7 @@ static void mesh_send_alive(void);
 static void mesh_send_topology(void);
 static void mesh_monitor_tick(uint32_t now);
 static void mesh_topo_notify_host(void);
+static void mesh_topo_clear_dangling_parent(uint8_t freed_addr);
 
 /* Defined in the M7 section below; used by the timer. */
 static void mesh_standby_tick(uint32_t now);
@@ -684,6 +685,7 @@ static void mesh_timer_cb(void *)
                     s_cover[a]        = MESH_ADDR_NONE;
                     s_direct_owner[a] = MESH_ADDR_NONE; /* no claim to protect once freed */
                     s_heard_ms[a]     = now;    /* neutral until re-allocated */
+                    mesh_topo_clear_dangling_parent(a);
                 }
             }
             s_child_heard_ms[c] = 0;
@@ -699,6 +701,7 @@ static void mesh_timer_cb(void *)
                 s_cover[a]        = MESH_ADDR_NONE;
                 s_direct_owner[a] = MESH_ADDR_NONE; /* no claim to protect once freed */
                 s_heard_ms[a]     = now;        /* neutral until re-allocated */
+                mesh_topo_clear_dangling_parent(a);
             }
         }
         /* Flood the occupied bitmap when the table actually changed (an address
@@ -2321,6 +2324,21 @@ static void mesh_topo_notify_host(void)
 {
     if (mesh_is_enabled()) {
         MessageQueue_setTopoDirty(true);
+    }
+}
+
+/* An address just got freed (evicted or recycled): any OTHER node's topology
+ * row that still names it as a parent is now a dangling reference -- clear
+ * it rather than let the map show a freed address as still being someone's
+ * parent.  Display-only: a node's own live route is independent of root's
+ * topology snapshot, so this does not touch actual routing. */
+static void mesh_topo_clear_dangling_parent(uint8_t freed_addr)
+{
+    for (uint8_t c = MESH_FIRST_NONROOT_ADDR; c <= MESH_ADDR_MAX; c++) {
+        if (s_topo_parent[c] == freed_addr) {
+            s_topo_parent[c] = MESH_ADDR_NONE;
+            mesh_topo_notify_host();
+        }
     }
 }
 
