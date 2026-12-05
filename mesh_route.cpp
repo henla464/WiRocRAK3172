@@ -27,10 +27,11 @@ uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf)
      * use showed cost 1 (originally >= 12.5 dB margin) essentially
      * unreachable in practice even up close, while cost 2 (>= 10.0 dB) was
      * confirmed achievable -- so that becomes the new top band instead.  The
-     * SX126x SNR report saturates near +8 dB; at SF5 (floor -2.5 dB) the
-     * 10.0 dB margin of the (new) top band is close to that ceiling, so the
-     * meter's ceiling itself also counts as the top band. */
-    if (margin >= 100 || snr_x10 >= 80) return 1;  /* >= 10.0 dB margin */
+     * SX126x SNR report was field-observed to saturate near +7 dB, lower
+     * than the chip's nominal ~+8 dB ceiling; at SF5 (floor -2.5 dB) the
+     * 10.0 dB margin of the (new) top band is close to that observed
+     * ceiling, so the meter's ceiling itself also counts as the top band. */
+    if (margin >= 100 || snr_x10 >= 70) return 1;  /* >= 10.0 dB margin */
     if (margin >= 75)  return 2;                   /* >=  7.5 dB margin */
     if (margin >= 50)  return 3;                   /* >=  5.0 dB margin */
     if (margin >= 25)  return 4;                   /* >=  2.5 dB margin */

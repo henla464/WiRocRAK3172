@@ -61,7 +61,7 @@ int main(void)
     /* --- thresholds shift with the SF's demodulation floor -------------- */
     /* SF5 floor -2.5 dB: cost1 >= +7.5, floor (cost5) at -2.5, cost9 below -5.0. */
     CHECK(mesh_route_link_cost(75, 5)  == 1);   /* margin 10.0 exactly */
-    CHECK(mesh_route_link_cost(74, 5)  == 2);   /* margin 9.9 */
+    CHECK(mesh_route_link_cost(69, 5)  == 2);   /* margin 9.4, below snr override */
     CHECK(mesh_route_link_cost(-25, 5) == 5);   /* margin 0.0, at the floor */
     CHECK(mesh_route_link_cost(-50, 5) == 6);   /* margin -2.5 exactly */
     CHECK(mesh_route_link_cost(-51, 5) == 9);   /* below floor */
