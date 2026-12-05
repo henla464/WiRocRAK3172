@@ -2370,8 +2370,9 @@ static void mesh_topo_note_parent(uint8_t addr, uint8_t parent)
 
 /* Root: apply a node's claim to the RAM-only table.  Adopt the claimed
  * address when it is free, re-assert our existing assignment when the node device
- * id is already known, and fall back to a fresh allocation when the claimed address
- * is already taken.  Shared by the unicast and flooded claim paths. */
+ * id is already known, and drop the claim outright when the claimed address is
+ * already held by a different device id.  Shared by the unicast and flooded
+ * claim paths. */
 static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
 {
     uint8_t want = (uint8_t)(h->src & MESH_ADDR_MASK);  /* node's own address */
@@ -2391,26 +2392,25 @@ static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload
     } else if (mesh_alloc_claim(payload, want)) {
         addr = want;
     } else {
-        /* claimed address taken by another node: assign a fresh one */
-        addr = mesh_alloc_assign(payload);
-        if (addr != MESH_ADDR_NONE) {
-            s_heard_ms[addr] = millis();    /* fresh: not silent, just new */
-            mesh_send_addr_assign(payload, addr);
-        }
+        /* An unknown device id claiming an address another device id already
+         * holds. Handing it a fresh address instead is what let a single
+         * corrupted claim latch a phantom node into the table for a full
+         * MESH_EVICT_MS: the garbled device id is unknown by construction, so
+         * it always took this branch and always consumed an address.
+         *
+         * A genuinely new node does not need this branch -- it joins through
+         * JOIN_REQ (mesh_rx_join_req), which allocates properly. A node whose
+         * stored address really was taken while it was away gets told so by
+         * the ADDR_TABLE it will hear, and re-joins. So the only traffic this
+         * branch uniquely served was the corrupt kind: drop it. */
+        return;
     }
-    if (addr == MESH_ADDR_NONE) {
-        return;                             /* pool exhausted: nothing to credit */
-    }
-    /* Only now that we know which address this claim actually resolved to --
-     * `want` itself only when there was no collision -- do we touch cover
-     * and topology state. Applying these to `want` unconditionally, before
-     * the collision check above, could (a) stomp on the cover/topology state
-     * of whoever actually already holds `want`, and (b) leave the address
-     * this claim was *actually* reassigned to with no topology row at all
-     * (age=never forever) -- the exact "ghost allocation" symptom this was
-     * chased for. last_hop is whichever of our own direct children actually
-     * handed us this claim -- same reasoning as mesh_rx_data_uplink's root
-     * branch. */
+    /* Only now that we know which address this claim actually resolved to do
+     * we touch cover and topology state. Applying these to `want` before the
+     * collision check above would stomp on the cover/topology state of
+     * whoever actually already holds `want`. last_hop is whichever of our own
+     * direct children actually handed us this claim -- same reasoning as
+     * mesh_rx_data_uplink's root branch. */
     mesh_cover_claim(addr, h->last_hop);
     if (plen >= MESH_NODE_DEVICE_ID_LEN + 1) {
         mesh_topo_note_parent(addr, payload[MESH_NODE_DEVICE_ID_LEN]);
