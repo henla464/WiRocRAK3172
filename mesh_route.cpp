@@ -23,16 +23,20 @@ uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf)
 {
     int32_t margin = (int32_t)snr_x10 - (int32_t)mesh_route_snr_floor_x10(sf);
 
-    /* The SX126x SNR report saturates near +8 dB.  At SF5 (floor -2.5 dB) the
-     * 12.5 dB margin of the top band is therefore unmeasurable, so the
-     * meter's ceiling itself has to count as the top band. */
-    if (margin >= 125 || snr_x10 >= 80) return 1;  /* >= 12.5 dB margin */
-    if (margin >= 100) return 2;                   /* >= 10.0 dB margin */
-    if (margin >= 75)  return 3;                   /* >=  7.5 dB margin */
-    if (margin >= 50)  return 4;                   /* >=  5.0 dB margin */
-    if (margin >= 25)  return 5;                   /* >=  2.5 dB margin */
-    if (margin >= 0)   return 6;                   /* at the floor      */
-    return MESH_LINK_COST_WORST;                   /* below floor: avoid */
+    /* Shifted down one 2.5 dB step from the original "classic" bands: field
+     * use showed cost 1 (originally >= 12.5 dB margin) essentially
+     * unreachable in practice even up close, while cost 2 (>= 10.0 dB) was
+     * confirmed achievable -- so that becomes the new top band instead.  The
+     * SX126x SNR report saturates near +8 dB; at SF5 (floor -2.5 dB) the
+     * 10.0 dB margin of the (new) top band is close to that ceiling, so the
+     * meter's ceiling itself also counts as the top band. */
+    if (margin >= 100 || snr_x10 >= 80) return 1;  /* >= 10.0 dB margin */
+    if (margin >= 75)  return 2;                   /* >=  7.5 dB margin */
+    if (margin >= 50)  return 3;                   /* >=  5.0 dB margin */
+    if (margin >= 25)  return 4;                   /* >=  2.5 dB margin */
+    if (margin >= 0)   return 5;                   /* at the floor      */
+    if (margin >= -25) return 6;                   /* just below floor  */
+    return MESH_LINK_COST_WORST;                   /* well below floor: avoid */
 }
 
 static void mesh_route_clear(mesh_route_t *r)

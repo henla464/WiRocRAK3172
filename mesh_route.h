@@ -47,7 +47,8 @@ typedef struct {
 
 /* Map a smoothed SNR (0.1 dB units) to a small integer link cost, given the
  * active spreading factor `sf` (its demodulation floor sets the reference).
- * At SF7 this reproduces the fixed >= +5 / 0 / -5 dB thresholds. */
+ * At SF7 this reproduces margin >= 10.0/7.5/5.0/2.5/0.0/-2.5 dB -> cost
+ * 1/2/3/4/5/6, worse than that -> cost 9 (see MESH_LINK_COST_WORST). */
 uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf);
 
 /* Pick the parent from `count` neighbours, honouring `hysteresis` against the

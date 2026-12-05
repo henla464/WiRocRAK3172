@@ -40,38 +40,41 @@ int main(void)
     mesh_route_neighbor_t n[NEIGH_MAX];
     mesh_route_t cur, out;
 
-    /* --- link-cost mapping: SF7 (floor -7.5 dB), 2.5 dB steps -- margin
-     * >=12.5/10.0/7.5/5.0/2.5/0.0 dB -> cost 1/2/3/4/5/6, below floor -> 9. */
-    CHECK(mesh_route_link_cost(90, 7)   == 1);  /* well above            */
-    CHECK(mesh_route_link_cost(50, 7)   == 1);  /* margin 12.5 exactly   */
-    CHECK(mesh_route_link_cost(49, 7)   == 2);  /* margin 12.4           */
-    CHECK(mesh_route_link_cost(25, 7)   == 2);  /* margin 10.0 exactly   */
-    CHECK(mesh_route_link_cost(24, 7)   == 3);  /* margin 9.9            */
-    CHECK(mesh_route_link_cost(0, 7)    == 3);  /* margin 7.5 exactly    */
-    CHECK(mesh_route_link_cost(-1, 7)   == 4);  /* margin 7.4            */
-    CHECK(mesh_route_link_cost(-25, 7)  == 4);  /* margin 5.0 exactly    */
-    CHECK(mesh_route_link_cost(-26, 7)  == 5);  /* margin 4.9            */
-    CHECK(mesh_route_link_cost(-50, 7)  == 5);  /* margin 2.5 exactly    */
-    CHECK(mesh_route_link_cost(-51, 7)  == 6);  /* margin 2.4            */
-    CHECK(mesh_route_link_cost(-75, 7)  == 6);  /* margin 0.0, at the floor */
-    CHECK(mesh_route_link_cost(-76, 7)  == 9);  /* margin -0.1, below floor */
+    /* --- link-cost mapping: SF7 (floor -7.5 dB), 2.5 dB steps, shifted down
+     * one step from the original "classic" bands -- margin
+     * >=10.0/7.5/5.0/2.5/0.0/-2.5 dB -> cost 1/2/3/4/5/6, below that -> 9. */
+    CHECK(mesh_route_link_cost(90, 7)   == 1);  /* well above             */
+    CHECK(mesh_route_link_cost(25, 7)   == 1);  /* margin 10.0 exactly    */
+    CHECK(mesh_route_link_cost(24, 7)   == 2);  /* margin 9.9             */
+    CHECK(mesh_route_link_cost(0, 7)    == 2);  /* margin 7.5 exactly     */
+    CHECK(mesh_route_link_cost(-1, 7)   == 3);  /* margin 7.4             */
+    CHECK(mesh_route_link_cost(-25, 7)  == 3);  /* margin 5.0 exactly     */
+    CHECK(mesh_route_link_cost(-26, 7)  == 4);  /* margin 4.9             */
+    CHECK(mesh_route_link_cost(-50, 7)  == 4);  /* margin 2.5 exactly     */
+    CHECK(mesh_route_link_cost(-51, 7)  == 5);  /* margin 2.4             */
+    CHECK(mesh_route_link_cost(-75, 7)  == 5);  /* margin 0.0, at the floor */
+    CHECK(mesh_route_link_cost(-76, 7)  == 6);  /* margin -0.1            */
+    CHECK(mesh_route_link_cost(-100, 7) == 6);  /* margin -2.5 exactly    */
+    CHECK(mesh_route_link_cost(-101, 7) == 9);  /* margin -2.6, well below floor */
     CHECK(mesh_route_link_cost(-200, 7) == 9);
 
     /* --- thresholds shift with the SF's demodulation floor -------------- */
-    /* SF5 floor -2.5 dB: cost1 >= +10.0, floor (cost6) at -2.5, below -> 9. */
-    CHECK(mesh_route_link_cost(100, 5) == 1);   /* margin 12.5 exactly */
-    CHECK(mesh_route_link_cost(79, 5)  == 2);   /* margin 10.4, below the SNR-meter override (snr<80) */
-    CHECK(mesh_route_link_cost(-25, 5) == 6);   /* margin 0.0, at the floor */
-    CHECK(mesh_route_link_cost(-26, 5) == 9);   /* below floor */
-    /* SF8 floor -10.0 dB: cost1 >= +2.5, floor (cost6) at -10.0, below -> 9. */
-    CHECK(mesh_route_link_cost(25, 8)   == 1);  /* margin 12.5 exactly */
-    CHECK(mesh_route_link_cost(24, 8)   == 2);  /* margin 12.4 */
-    CHECK(mesh_route_link_cost(-100, 8) == 6);  /* margin 0.0, at the floor */
-    CHECK(mesh_route_link_cost(-101, 8) == 9);  /* below floor */
+    /* SF5 floor -2.5 dB: cost1 >= +7.5, floor (cost5) at -2.5, cost9 below -5.0. */
+    CHECK(mesh_route_link_cost(75, 5)  == 1);   /* margin 10.0 exactly */
+    CHECK(mesh_route_link_cost(74, 5)  == 2);   /* margin 9.9 */
+    CHECK(mesh_route_link_cost(-25, 5) == 5);   /* margin 0.0, at the floor */
+    CHECK(mesh_route_link_cost(-50, 5) == 6);   /* margin -2.5 exactly */
+    CHECK(mesh_route_link_cost(-51, 5) == 9);   /* below floor */
+    /* SF8 floor -10.0 dB: cost1 >= 0.0, floor (cost5) at -10.0, cost9 below -12.5. */
+    CHECK(mesh_route_link_cost(0, 8)    == 1);  /* margin 10.0 exactly */
+    CHECK(mesh_route_link_cost(-1, 8)   == 2);  /* margin 9.9 */
+    CHECK(mesh_route_link_cost(-100, 8) == 5);  /* margin 0.0, at the floor */
+    CHECK(mesh_route_link_cost(-125, 8) == 6);  /* margin -2.5 exactly */
+    CHECK(mesh_route_link_cost(-126, 8) == 9);  /* below floor */
 
     /* --- prefer a good 2-hop path over a weak direct link to the root --- */
     std::memset(n, 0, sizeof(n));
-    put(n, 0, MESH_ROOT_ADDR, -100, 0, 0);   /* root, weak link: 9+0 = 9  */
+    put(n, 0, MESH_ROOT_ADDR, -100, 0, 0);   /* root, weak link: 6+0 = 6  */
     put(n, 1, 5, 80, 1, 1);                     /* relay, good, cost 1: 1+1=2  */
     std::memset(&cur, 0, sizeof(cur));
     cur.parent_addr = MESH_ADDR_NONE;
@@ -107,13 +110,13 @@ int main(void)
      * actually (re)selected: a stale struct copy here previously let an
      * improving or worsening link go unreported indefinitely. */
     std::memset(n, 0, sizeof(n));
-    put(n, 0, 3, -50, 0, 1);  /* same parent, link now poor: 5 + 0 = 5 */
+    put(n, 0, 3, -50, 0, 1);  /* same parent, link now poor: 4 + 0 = 4 */
     cur.parent_addr = 3;
     cur.self_cost   = 1;      /* stale: was cost 1 when last (re)selected */
     cur.self_hops   = 2;
     mesh_route_select(n, NEIGH_MAX, &cur, 9, MESH_PARENT_HYSTERESIS, &out);
     CHECK(out.parent_addr == 3);
-    CHECK(out.self_cost == 5);              /* refreshed, not frozen at 1 */
+    CHECK(out.self_cost == 4);              /* refreshed, not frozen at 1 */
     CHECK(out.self_hops == 2);
 
     /* --- a strictly better path (by >= margin) does move the parent ----- */
