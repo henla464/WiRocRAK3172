@@ -1621,10 +1621,51 @@ static bool queue_ack(bool drf1268dsCompatMode, uint8_t channelNumber, uint8_t c
  * hash validates; hash receives the two bytes the ACK must echo.  `off` skips
  * the drf1268ds compat channel byte.  Shared by the plain-P2P auto-ACK and the
  * mesh root's auto-ACK (mesh payloads carry no compat byte, off = 0). */
-bool wiroc_ack_requested(const uint8_t *buf, uint16_t len, uint16_t off, uint8_t hash[2])
+/* De-interleave maps for the punch types that carry an ACK-request hash.
+ *
+ * Entry i is the air position holding logical byte i, i.e. the inverse of
+ * WiRoc-Python-2's LoraRadioMessageRS.py `InterleavingInAirOrder` (which maps
+ * air position -> logical index).  Logical order is what the host hashes over:
+ * LoraRadioMessageReDCoSRS.GenerateAndGetCRC() hashes payloadData + rsCodeData,
+ * i.e. logical bytes 1..n-3, and GetByteArray() lays the message out as
+ * header | payload | RS | CRC0 | CRC1 -- so the last two logical bytes are the
+ * hash to compare against and the header is excluded. */
+static const uint8_t k_air_punch[14] = {          /* type 0x07, payload 7 + ECC 4 */
+    0, 4, 2, 3, 5, 10, 6, 7, 8, 9, 11, 12, 13, 1
+};
+static const uint8_t k_air_punch_subsecond[15] = {/* type 0x0B, payload 8 + ECC 4 */
+    0, 4, 2, 3, 5, 11, 6, 7, 8, 9, 10, 12, 13, 14, 1
+};
+static const uint8_t k_air_punch_double[25] = {   /* type 0x08, payload 14 + ECC 8 */
+    0, 5, 2, 3, 4, 13, 6, 7, 17, 8, 9, 10, 23, 11, 12,
+    14, 15, 16, 18, 19, 20, 21, 22, 1, 24
+};
+static const uint8_t k_air_punch_double_subsecond[27] = {
+                                                  /* type 0x0C, payload 16 + ECC 8 */
+    0, 5, 2, 3, 4, 14, 6, 7, 9, 19, 8, 10, 11, 25, 12, 13, 17,
+    15, 16, 18, 20, 21, 22, 23, 24, 1, 26
+};
+
+/* De-interleave `n` bytes per `air`, then check the trailing two logical bytes
+ * against a SHAKE128 hash of everything between the header and them. */
+static bool wiroc_punch_hash_ok(const uint8_t *buf, uint16_t off,
+                                const uint8_t *air, uint8_t n, uint8_t hash[2])
 {
     uint8_t d[27];
-    uint8_t header;
+    uint8_t i;
+
+    for (i = 0; i < n; i++) {
+        d[i] = buf[off + air[i]];
+    }
+    shake128_2byte(hash, d + 1, (size_t)(n - 3));   /* header and the 2 hash bytes excluded */
+    return (hash[0] == d[n - 2]) && (hash[1] == d[n - 1]);
+}
+
+bool wiroc_ack_requested(const uint8_t *buf, uint16_t len, uint16_t off, uint8_t hash[2])
+{
+    const uint8_t *air;
+    uint8_t  n;
+    uint8_t  header;
 
     if (len <= off)
         return false;
@@ -1632,31 +1673,21 @@ bool wiroc_ack_requested(const uint8_t *buf, uint16_t len, uint16_t off, uint8_t
     if (!(header & 0x80) || (header & 0x20))
         return false;
 
-    if (len == 15 + off && ((header & 0x1F) == MSG_TYPE_PUNCH))
-    {
-        d[0] = buf[off+0];  d[1] = buf[off+4];  d[2] = buf[off+8];
-        d[3] = buf[off+2];  d[4] = buf[off+3];  d[5] = buf[off+5];
-        d[6] = buf[off+11]; d[7] = buf[off+6];  d[8] = buf[off+7];
-        d[9] = buf[off+9];  d[10] = buf[off+10]; d[11] = buf[off+12];
-        d[12] = buf[off+13]; d[13] = buf[off+14]; d[14] = buf[off+1];
-        shake128_2byte(hash, d + 1, 12);
-        return (hash[0] == d[13]) && (hash[1] == d[14]);
+    switch (header & 0x1F) {
+    case MSG_TYPE_PUNCH:
+        air = k_air_punch;                      n = sizeof(k_air_punch);                      break;
+    case MSG_TYPE_PUNCH_SUBSECOND:
+        air = k_air_punch_subsecond;            n = sizeof(k_air_punch_subsecond);            break;
+    case MSG_TYPE_PUNCH_DOUBLE:
+        air = k_air_punch_double;               n = sizeof(k_air_punch_double);               break;
+    case MSG_TYPE_PUNCH_DOUBLE_SUBSECOND:
+        air = k_air_punch_double_subsecond;     n = sizeof(k_air_punch_double_subsecond);     break;
+    default:
+        return false;
     }
-    if (len == 27 + off && ((header & 0x1F) == MSG_TYPE_PUNCH_DOUBLE))
-    {
-        d[0] = buf[off+0];  d[1] = buf[off+5];  d[2] = buf[off+10];
-        d[3] = buf[off+2];  d[4] = buf[off+3];  d[5] = buf[off+4];
-        d[6] = buf[off+14]; d[7] = buf[off+6];  d[8] = buf[off+7];
-        d[9] = buf[off+18]; d[10] = buf[off+22]; d[11] = buf[off+8];
-        d[12] = buf[off+9]; d[13] = buf[off+11]; d[14] = buf[off+25];
-        d[15] = buf[off+12]; d[16] = buf[off+13]; d[17] = buf[off+15];
-        d[18] = buf[off+16]; d[19] = buf[off+17]; d[20] = buf[off+19];
-        d[21] = buf[off+20]; d[22] = buf[off+21]; d[23] = buf[off+23];
-        d[24] = buf[off+24]; d[25] = buf[off+1]; d[26] = buf[off+26];
-        shake128_2byte(hash, d + 1, 24);
-        return (hash[0] == d[25]) && (hash[1] == d[26]);
-    }
-    return false;
+    if (len != (uint16_t)(n + off))
+        return false;
+    return wiroc_punch_hash_ok(buf, off, air, n, hash);
 }
 
 void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
