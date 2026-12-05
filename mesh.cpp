@@ -2376,30 +2376,44 @@ static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload
 {
     uint8_t want = (uint8_t)(h->src & MESH_ADDR_MASK);  /* node's own address */
     uint8_t have;
+    uint8_t addr;    /* whichever address this claim actually ends up bound to */
 
     if (want < MESH_FIRST_NONROOT_ADDR || want > MESH_ADDR_MAX) {
         return;
     }
-    /* last_hop is whichever of our own direct children actually handed us
-     * this claim -- same reasoning as mesh_rx_data_uplink's root branch. */
-    mesh_cover_claim(want, h->last_hop);
-    /* A claim also reports the node's parent (the topology map's tree edge). */
-    if (plen >= MESH_NODE_DEVICE_ID_LEN + 1) {
-        mesh_topo_note_parent(want, payload[MESH_NODE_DEVICE_ID_LEN]);
-    }
     have = mesh_alloc_lookup(payload);
     if (have == want) {
-        /* already known -- nothing to do */
+        addr = want;                        /* already known -- nothing to do */
     } else if (have != MESH_ADDR_NONE) {
         /* node device id known under another address: re-assert ours */
         mesh_send_addr_assign(payload, have);
-    } else if (!mesh_alloc_claim(payload, want)) {
+        addr = have;
+    } else if (mesh_alloc_claim(payload, want)) {
+        addr = want;
+    } else {
         /* claimed address taken by another node: assign a fresh one */
-        uint8_t na = mesh_alloc_assign(payload);
-        if (na != MESH_ADDR_NONE) {
-            s_heard_ms[na] = millis();  /* fresh: not silent, just new */
-            mesh_send_addr_assign(payload, na);
+        addr = mesh_alloc_assign(payload);
+        if (addr != MESH_ADDR_NONE) {
+            s_heard_ms[addr] = millis();    /* fresh: not silent, just new */
+            mesh_send_addr_assign(payload, addr);
         }
+    }
+    if (addr == MESH_ADDR_NONE) {
+        return;                             /* pool exhausted: nothing to credit */
+    }
+    /* Only now that we know which address this claim actually resolved to --
+     * `want` itself only when there was no collision -- do we touch cover
+     * and topology state. Applying these to `want` unconditionally, before
+     * the collision check above, could (a) stomp on the cover/topology state
+     * of whoever actually already holds `want`, and (b) leave the address
+     * this claim was *actually* reassigned to with no topology row at all
+     * (age=never forever) -- the exact "ghost allocation" symptom this was
+     * chased for. last_hop is whichever of our own direct children actually
+     * handed us this claim -- same reasoning as mesh_rx_data_uplink's root
+     * branch. */
+    mesh_cover_claim(addr, h->last_hop);
+    if (plen >= MESH_NODE_DEVICE_ID_LEN + 1) {
+        mesh_topo_note_parent(addr, payload[MESH_NODE_DEVICE_ID_LEN]);
     }
 }
 
