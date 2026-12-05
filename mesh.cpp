@@ -3060,7 +3060,8 @@ uint8_t mesh_get_path_cost(void)
     return s_route.self_cost;
 }
 
-void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr)
+void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
+                    bool crc_ok)
 {
     mesh_header_t h;
     const uint8_t *payload;
@@ -3075,6 +3076,34 @@ void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr)
     }
     s_rx_rssi = rssi;
     s_rx_snr  = snr;
+
+    /* A frame that failed the PHY CRC reaches us for exactly one reason: so the
+     * host can run its own Reed-Solomon ECC over a data payload the hardware
+     * would otherwise have thrown away.  Nothing about such a frame is
+     * trustworthy -- its header failed the same check its payload did -- so it
+     * feeds no state (neighbour table, link cost, liveness, pendings, dedup)
+     * and is never relayed: a garbled dst/hops would only inject it somewhere
+     * arbitrary, and a garbled src would credit the wrong node.
+     *
+     * Delivery still consults the untrusted header for addressing, because the
+     * alternative is worse: handing the host every corrupt frame we overhear
+     * would have each relay deliver copies of other nodes' punches.  A
+     * mis-addressed frame therefore costs the host one failed ECC attempt,
+     * which is the whole point of forwarding it in the first place. */
+    if (!crc_ok) {
+        bool for_us = (h.type == MESH_TYPE_DATA_UPLINK)
+                          ? mesh_at_root()  /* root delivers, standby mirrors */
+                          : (h.type == MESH_TYPE_DATA_DOWNLINK &&
+                             !mesh_is_standby() &&
+                             h.dst == mesh_get_address());
+
+        if (for_us) {
+            mesh_deliver_to_host(buf + MESH_HEADER_SIZE,
+                                 (uint8_t)(len - MESH_HEADER_SIZE),
+                                 h.src, MESH_HOST_STATUS_CRC_ERROR);
+        }
+        return;
+    }
     s_rx_any++;
     s_last_type = h.type;
     if (h.type == MESH_TYPE_ADDR_ASSIGN) {

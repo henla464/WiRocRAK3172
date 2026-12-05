@@ -309,10 +309,20 @@ bool    mesh_topo_row(uint8_t index, mesh_topo_row_t *out);
 /* Root boot epoch last heard (0 while unknown). */
 uint16_t mesh_get_epoch(void);
 
+/* Bit in a delivered message's Status byte marking a payload whose PHY CRC
+ * failed: the bytes are unverified and only worth the host's own ECC attempt.
+ * (0x80 in the same byte means the module already sent the application ACK.)
+ * The host masks the bits it knows, so this is additive. */
+#define MESH_HOST_STATUS_CRC_ERROR  0x40
+
 /* Parse an incoming mesh frame (already gated on mesh_is_enabled() by caller).
  * M1: validates + dedups.  M2: join/assign/table.  M3: beacon + uplink.
- * M4: downlink + implicit link-ACK retries.  M5: epoch/claim recovery. */
-void    mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr);
+ * M4: downlink + implicit link-ACK retries.  M5: epoch/claim recovery.
+ * `crc_ok` false means the PHY CRC failed and only the raw payload of a data
+ * frame addressed to us is passed to the host -- see the comment at the top of
+ * the implementation for why such a frame feeds no state and is never relayed. */
+void    mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
+                       bool crc_ok);
 
 /* Enqueue a fully-built mesh frame for transmission (drained by the timer). */
 bool    mesh_send_frame(const uint8_t *frame, uint8_t len);
