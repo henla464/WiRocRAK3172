@@ -79,6 +79,13 @@ void setup() {
 
 
     // Enable RX permanent with TX possible
+    // Never pair this with api.lora.symbolTimeout.set(<non-zero>): 65533 leaves
+    // isContinue_compatible_tx set, and a non-zero symbol timeout makes the
+    // driver's SetRxConfig non-continuous, so radio.c takes the receiver to
+    // standby after each frame and nothing re-arms it -- the node goes deaf
+    // until its next send.  The value persists in NVM and only values above
+    // SYMBTIMEOUT_MAX are clamped back to 0, so an in-range one survives
+    // reboots with nothing healing it.  Zero symbol timeout is the default.
 	api.lora.precv(65533);
 
     // Listen before talk: loads the pin and estimates the noise floor, so it
