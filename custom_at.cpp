@@ -1664,25 +1664,46 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
     digitalWrite(LED_BLUE_RECEIVE, LOW);
 
     // Feeds the LBT link-quality gate: only a frame that actually decoded
-    // tells us the downlink margin is good.
-    lbt_note_rx(recv_data_pkg.Rssi, recv_data_pkg.Snr);
+    // tells us the downlink margin is good -- a CRC-failed frame now arrives
+    // with real RSSI/SNR of its own (see below), which is exactly the sample
+    // this gate must not be fed.
+    if (recv_data_pkg.Status == LORA_P2P_RXDONE) {
+        lbt_note_rx(recv_data_pkg.Rssi, recv_data_pkg.Snr);
+    }
 
     // In mesh mode every on-air frame is a mesh frame: hand it to the mesh
     // layer (validate, dedup, route, and deliver uplink payloads to the host).
     if (mesh_is_enabled())
     {
-        /* OnRxError (CRC fail) and OnRxTimeout call this same callback with
-         * Buffer/BufferSize left untouched from the last successful RxDone --
-         * without this guard, every CRC error replays the previous good frame
-         * into mesh_handle_rx as if freshly received. */
-        if (recv_data_pkg.Status == LORA_P2P_RXDONE) {
+        /* RXDONE is a frame that passed the PHY CRC.  RXERROR is one that did
+         * not, but whose bytes the driver now reads out of the FIFO anyway
+         * (RxErrorWithData) so the host still gets to run its own ECC over a
+         * data payload -- mesh_handle_rx trusts nothing in such a frame beyond
+         * forwarding that payload.  Any other status means the callback fired
+         * with no fresh data at all: Buffer/BufferSize still hold the last
+         * good frame, which must never be replayed. */
+        if (recv_data_pkg.Status == LORA_P2P_RXDONE ||
+            recv_data_pkg.Status == LORA_P2P_RXERROR) {
             mesh_handle_rx(recv_data_pkg.Buffer, recv_data_pkg.BufferSize,
-                           recv_data_pkg.Rssi, recv_data_pkg.Snr);
+                           recv_data_pkg.Rssi, recv_data_pkg.Snr,
+                           recv_data_pkg.Status == LORA_P2P_RXDONE);
         }
         arm_one_shot(RAK_TIMER_0, turn_off_receive_led, 150);
         return;
     }
 
+    /* Plain P2P has the same stale-buffer hazard the mesh branch guards above:
+     * on RXTIMEOUT the callback fires with Buffer/BufferSize still holding the
+     * last good frame, and enqueuing that hands the host a duplicate of a
+     * message it already has.  RXERROR does carry its own bytes now, and the
+     * host is told as much -- Status travels with the message untouched, so it
+     * can decide for itself whether to run its ECC over them. */
+    if (recv_data_pkg.Status != LORA_P2P_RXDONE &&
+        recv_data_pkg.Status != LORA_P2P_RXERROR)
+    {
+        arm_one_shot(RAK_TIMER_0, turn_off_receive_led, 150);
+        return;
+    }
     // Drop message when queue is full
     if (MessageQueue_isFull(&incomingMessageQueue))
     {
