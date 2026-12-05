@@ -1782,8 +1782,15 @@ static void mesh_check_parent_staleness(uint32_t now)
          * very next expected beacon, treat it as suspect: clamp to the worst
          * band so routing and topology reports both reflect "unconfirmed",
          * instead of silently trusting a stale good reading for the whole
-         * remaining ~1.5x gap to outright eviction. */
-        if ((uint32_t)(now - n->last_ms) > next1) {
+         * remaining ~1.5x gap to outright eviction.
+         *
+         * `next1` itself is only the bare prediction -- pad it by the same
+         * jitter percentage as `stale` above, or a single on-time beacon
+         * that simply lands on the late side of its jitter window (nothing
+         * actually lost) trips this every time, producing a cost-9 blip
+         * that self-corrects on the very next beacon. */
+        if ((uint32_t)(now - n->last_ms) >
+            next1 * (100u + MESH_BEACON_JITTER_PCT) / 100u) {
             n->link_cost = MESH_LINK_COST_WORST;
         }
     }
