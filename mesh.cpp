@@ -77,6 +77,27 @@ bool mesh_config_save(void)
     return api.system.flash.set(MESH_FLASH_OFFSET, (uint8_t *)&s_cfg, sizeof(s_cfg));
 }
 
+/* Ask for a save instead of performing one, for the paths that run in the
+ * SUBGHZ interrupt.  mesh_handle_rx() is called straight out of the radio ISR
+ * (RadioIrqProcess() invokes the P2P receive callback inline), and
+ * api.system.flash.set() is a read-modify-write of a whole flash page: it
+ * blocks for milliseconds with the flash bus stalled.  Doing that inside the
+ * radio interrupt blows every timing budget around it -- the host's reply
+ * window included -- so the RX handlers set this flag and mesh_timer_cb()
+ * performs the write from the main loop.
+ *
+ * The drain writes s_cfg as it stands then, not as it stood at the request, so
+ * several changes in one tick collapse into one page write.  The cost is up to
+ * one MESH_TIMER_PERIOD_MS of exposure to a power cut: a node that loses power
+ * in that window boots on its old address and re-joins, which is a path it
+ * already has to handle. */
+static bool s_cfg_save_due;
+
+static void mesh_config_save_deferred(void)
+{
+    s_cfg_save_due = true;
+}
+
 /* ======================================================================= */
 /*  TX queue (drained by the mesh timer)                                  */
 /* ======================================================================= */
@@ -609,6 +630,13 @@ static void mesh_timer_cb(void *)
 
     if (!mesh_is_enabled() || !mesh_has_node_device_id()) {
         return;                         /* every mesh device carries a device id */
+    }
+    /* Perform any save an RX handler asked for -- here, in the main loop,
+     * never in the radio ISR (see mesh_config_save_deferred).  Before the
+     * standby / contending-root branch below, both of which can return. */
+    if (s_cfg_save_due) {
+        s_cfg_save_due = false;
+        mesh_config_save();
     }
     mesh_refresh_radio_params();
     mesh_tx_drain();
@@ -1479,7 +1507,7 @@ static void mesh_rx_addr_assign(const mesh_header_t *h, const uint8_t *payload, 
             if (addr >= MESH_FIRST_NONROOT_ADDR) {
                 if (mesh_get_address() != addr) {
                     mesh_set_address(addr);
-                    mesh_config_save();
+                    mesh_config_save_deferred();
                     s_adopt++;
                 }
                 mesh_update_state();
@@ -1489,7 +1517,7 @@ static void mesh_rx_addr_assign(const mesh_header_t *h, const uint8_t *payload, 
             /* Our address was handed to a different node: relinquish it and
              * re-join so no duplicate address can persist (safety net). */
             mesh_set_address(MESH_ADDR_NONE);
-            mesh_config_save();
+            mesh_config_save_deferred();
             mesh_update_state();
             mesh_beacon_fast();
         }
@@ -1519,7 +1547,7 @@ static void mesh_rx_addr_table(const mesh_header_t *h, const uint8_t *payload, u
              * (M5 will refine this with an explicit grace policy). */
             s_table_miss = 0;
             mesh_set_address(MESH_ADDR_NONE);
-            mesh_config_save();
+            mesh_config_save_deferred();
             mesh_update_state();
             mesh_beacon_fast();
         }
@@ -2977,7 +3005,7 @@ static void mesh_root_demote_to_standby(void)
     mesh_set_standby(true);             /* clears root + address, resets state */
     s_root_seen     = true;
     s_root_alive_ms = millis();
-    mesh_config_save();                 /* persist the role across a reboot      */
+    mesh_config_save_deferred();        /* persist the role across a reboot      */
 }
 
 /* A rival asked "who is root?".  Lowest device id wins: if we are junior we
