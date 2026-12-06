@@ -3165,7 +3165,15 @@ static void mesh_root_contend_tick(uint32_t now)
 
 uint16_t mesh_get_epoch(void)
 {
-    return mesh_is_root() ? s_boot_epoch : s_root_epoch;
+    /* Report what is actually on the wire: the beacon carries 3 bits
+     * (mesh_emit_beacon), so a node only ever holds those, while the root's
+     * s_boot_epoch is the full 16-bit flash boot counter.  Reporting them
+     * unmasked made a root and its own nodes disagree about the same epoch --
+     * boot 9 showed as 9 on the root and 1 on every node -- which defeats the
+     * point of a diagnostic whose whole use is comparing two units.  Mask
+     * here only; s_boot_epoch stays full width internally, where
+     * mesh_apply_role() uses 0 as its "unset" marker. */
+    return (uint16_t)((mesh_is_root() ? s_boot_epoch : s_root_epoch) & 0x07);
 }
 
 uint8_t mesh_get_parent(void)
