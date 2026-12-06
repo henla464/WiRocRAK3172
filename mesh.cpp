@@ -1009,7 +1009,19 @@ static uint16_t mesh_bm_protected_elsewhere(uint8_t owner, uint16_t bits)
  * resets the protection window. */
 static void mesh_child_bm_claim(uint8_t owner, uint16_t bits, bool authoritative)
 {
-    uint16_t effective = authoritative ? bits
+    uint16_t effective;
+
+    /* `owner` must be a real child address.  With owner out of range -- 0 for
+     * MESH_ADDR_NONE, or 1 for the root -- the loop below matches no `c` at
+     * all, so instead of moving the bits to their owner it clears them from
+     * every child, and the authoritative branch then stamps
+     * s_direct_owner[] with MESH_ADDR_NONE, which reads back as "unprotected"
+     * in mesh_bm_protected_elsewhere().  One bad address therefore erases a
+     * live subtree bit everywhere and drops its protection with it. */
+    if (owner < MESH_FIRST_NONROOT_ADDR || owner > MESH_ADDR_MAX) {
+        return;
+    }
+    effective = authoritative ? bits
                         : (uint16_t)(bits & ~mesh_bm_protected_elsewhere(owner, bits));
 
     for (uint8_t c = MESH_FIRST_NONROOT_ADDR; c <= MESH_ADDR_MAX; c++) {
@@ -2269,10 +2281,14 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
      * logical origin through every relay. */
     mesh_note_relay(h->last_hop, true);
     if (h->last_hop != h->src &&
-        h->src >= MESH_FIRST_NONROOT_ADDR && h->src <= MESH_ADDR_MAX) {
+        h->src >= MESH_FIRST_NONROOT_ADDR && h->src <= MESH_ADDR_MAX &&
+        h->last_hop >= MESH_FIRST_NONROOT_ADDR && h->last_hop <= MESH_ADDR_MAX) {
         /* This frame also proves h->src is currently reachable via
          * last_hop -- learn that immediately from ordinary data traffic,
-         * instead of waiting for last_hop's own next ADDR_ALIVE aggregate. */
+         * instead of waiting for last_hop's own next ADDR_ALIVE aggregate.
+         * last_hop is range-checked for the same reason mesh_note_relay()
+         * above checks its own: only a non-root node address indexes these
+         * per-child tables meaningfully. */
         s_child_bm[h->last_hop]   |= (uint16_t)(1u << h->src);
         s_child_bm_ms[h->last_hop] = millis();
         mesh_child_bm_claim(h->last_hop, (uint16_t)(1u << h->src), true);
@@ -2691,7 +2707,8 @@ static void mesh_forward_rootward(const mesh_header_t *h,
      * through every relay, but last_hop is set fresh at each one. */
     mesh_note_relay(h->last_hop, true);
     if (h->last_hop != h->src &&
-        h->src >= MESH_FIRST_NONROOT_ADDR && h->src <= MESH_ADDR_MAX) {
+        h->src >= MESH_FIRST_NONROOT_ADDR && h->src <= MESH_ADDR_MAX &&
+        h->last_hop >= MESH_FIRST_NONROOT_ADDR && h->last_hop <= MESH_ADDR_MAX) {
         /* This claim/topology report also proves h->src is currently
          * reachable via last_hop -- same reasoning as the uplink case. */
         s_child_bm[h->last_hop]   |= (uint16_t)(1u << h->src);
