@@ -1745,9 +1745,11 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
          * good frame, which must never be replayed. */
         if (recv_data_pkg.Status == LORA_P2P_RXDONE ||
             recv_data_pkg.Status == LORA_P2P_RXERROR) {
-            mesh_handle_rx(recv_data_pkg.Buffer, recv_data_pkg.BufferSize,
-                           recv_data_pkg.Rssi, recv_data_pkg.Snr,
-                           recv_data_pkg.Status == LORA_P2P_RXDONE);
+            /* Queue only -- we are in the SUBGHZ interrupt here, and the mesh
+             * parses the frame from its own timer context (mesh_rx_post). */
+            (void)mesh_rx_post(recv_data_pkg.Buffer, recv_data_pkg.BufferSize,
+                               recv_data_pkg.Rssi, recv_data_pkg.Snr,
+                               recv_data_pkg.Status == LORA_P2P_RXDONE);
         }
         arm_one_shot(RAK_TIMER_0, turn_off_receive_led, 150);
         return;

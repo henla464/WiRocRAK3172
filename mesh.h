@@ -88,6 +88,17 @@ bool    mesh_config_save(void);
 
 /* --- M1 plumbing -------------------------------------------------------- */
 #define MESH_TX_QUEUE_SIZE      8       /* queued outgoing mesh frames        */
+/* Received frames waiting to be parsed in main-loop context (mesh_rx_post).
+ * The drain runs ~1 ms after a frame lands, and the shortest mesh frame's
+ * airtime on this narrowband datarate is tens of ms, so two frames cannot
+ * arrive inside one drain latency; the depth is headroom for a main loop that
+ * is busy in a long housekeeping tick, not for a burst. */
+#define MESH_RX_QUEUE_SIZE      4
+/* Delay before the queued frames are parsed.  The RTC backing UTIL_TIMER runs
+ * at the full LSE rate on this part (RTC_N_PREDIV_S 15, AsynchPrediv 0: ~30 us
+ * per tick) and its MIN_ALARM_DELAY is 3 ticks, so ~92 us is the floor and 1 ms
+ * is honoured rather than clamped. */
+#define MESH_RX_DRAIN_MS        1
 #define MESH_MAX_FRAME          64      /* header + path + payload, in bytes  */
 #define MESH_DEDUP_SIZE         32      /* (src,seq) duplicate cache depth    */
 #define MESH_TIMER_PERIOD_MS    200     /* mesh housekeeping period           */
@@ -315,14 +326,23 @@ uint16_t mesh_get_epoch(void);
  * The host masks the bits it knows, so this is additive. */
 #define MESH_HOST_STATUS_CRC_ERROR  0x40
 
-/* Parse an incoming mesh frame (already gated on mesh_is_enabled() by caller).
- * M1: validates + dedups.  M2: join/assign/table.  M3: beacon + uplink.
- * M4: downlink + implicit link-ACK retries.  M5: epoch/claim recovery.
+/* Hand an incoming mesh frame to the mesh (already gated on mesh_is_enabled()
+ * by the caller).  Safe to call from the SUBGHZ interrupt, and that is the
+ * point: it only copies the frame into a short queue and schedules the drain,
+ * so all of the actual parsing -- M1 validate + dedup, M2 join/assign/table,
+ * M3 beacon + uplink, M4 downlink + implicit link-ACK retries, M5 epoch/claim
+ * recovery -- happens afterwards in timer (main-loop) context, where the rest
+ * of the mesh already runs.  That is what keeps the module's state single
+ * threaded; see the comment on mesh_rx_post() in the implementation.
+ *
  * `crc_ok` false means the PHY CRC failed and only the raw payload of a data
- * frame addressed to us is passed to the host -- see the comment at the top of
- * the implementation for why such a frame feeds no state and is never relayed. */
-void    mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
-                       bool crc_ok);
+ * frame addressed to us is passed to the host -- see the comment above
+ * mesh_handle_rx() in the implementation for why such a frame feeds no state
+ * and is never relayed.
+ *
+ * Returns false when the queue was full and the frame was dropped. */
+bool    mesh_rx_post(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
+                     bool crc_ok);
 
 /* Enqueue a fully-built mesh frame for transmission (drained by the timer). */
 bool    mesh_send_frame(const uint8_t *frame, uint8_t len);

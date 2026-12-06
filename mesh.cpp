@@ -347,6 +347,11 @@ static void mesh_root_announce_send(void);
 static void mesh_tx_schedule(void);
 static void mesh_tx_fast_cb(void *);
 
+/* Receive hand-off: the ISR queues, this drains it in main-loop context. */
+static void mesh_rx_drain_cb(void *);
+static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
+                           int8_t snr, bool crc_ok);
+
 /* Radio/beacon helpers defined further down; used by the timer. */
 static void mesh_refresh_radio_params(void);
 static uint32_t mesh_frame_airtime_ms(uint8_t len);
@@ -848,6 +853,7 @@ static bool mesh_timers_create(void)
 
     ok &= api.system.timer.create(RAK_TIMER_2, mesh_timer_cb, RAK_TIMER_PERIODIC);
     ok &= api.system.timer.create(RAK_TIMER_3, mesh_tx_fast_cb, RAK_TIMER_ONESHOT);
+    ok &= api.system.timer.create(RAK_TIMER_1, mesh_rx_drain_cb, RAK_TIMER_ONESHOT);
     return ok;
 }
 
@@ -3160,8 +3166,8 @@ uint8_t mesh_get_path_cost(void)
     return s_route.self_cost;
 }
 
-void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
-                    bool crc_ok)
+static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
+                           int8_t snr, bool crc_ok)
 {
     mesh_header_t h;
     const uint8_t *payload;
@@ -3343,5 +3349,105 @@ void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
     case MESH_TYPE_ROOT_QUERY:  mesh_rx_root_query(&h, payload, plen);    break;
     case MESH_TYPE_ROOT_ANNOUNCE: mesh_rx_root_announce(&h, payload, plen);break;
     default:                                                               break;
+    }
+}
+
+/* ======================================================================= */
+/*  Receive hand-off: SUBGHZ interrupt -> main loop                       */
+/* ======================================================================= */
+
+/* Everything above runs in timer (main-loop) context: the housekeeping tick,
+ * the TX drains, the AT handlers.  The radio receive callback does not --
+ * RadioOnDioIrq() calls RADIO_IRQ_PROCESS() -> RadioIrqProcess() -> OnRxDone()
+ * inline, and OnRxDone() invokes the P2P receive callback directly, so it runs
+ * in the SUBGHZ interrupt.  Parsing a frame there meant the ISR and the main
+ * loop mutated the same state with nothing between them: s_neigh, s_route,
+ * s_pending, s_txq, s_dedup, s_child_*, s_topo_*, the beacon and claim timers,
+ * the sequence counters, the allocator table -- effectively every variable in
+ * the module.  Guarding each one would have meant wrapping almost every
+ * function in a critical section, and the long interrupts-off windows that
+ * implies (the eviction sweep, for one) cost received frames.
+ *
+ * So the frame is copied here and parsed later instead, which removes the
+ * second context rather than synchronising it.  The queue is a true
+ * single-producer / single-consumer ring -- only the ISR writes `tail`, only
+ * the drain writes `head` -- so byte-wide volatile loads and stores make it
+ * safe with no critical section at all.  (The transmit queue cannot use the
+ * same trick: both contexts enqueue to it.)
+ *
+ * Only start() is called on the timer, never stop() first: UTIL_TIMER_Start()
+ * is a no-op on an already-running timer, so a second frame arriving before
+ * the drain fires simply rides along on the pending one -- the drain empties
+ * the whole ring.  Stopping first would risk cancelling a drain that was
+ * already scheduled and stranding a frame until the next one arrived, which is
+ * also why this must not be routed through custom_at.cpp's arm_one_shot().
+ *
+ * The ring is deliberately not cleared by mesh_state_clear(): clearing it
+ * would mean writing `head` from a path the ISR can reach
+ * (mesh_root_demote_to_standby -> mesh_set_standby), breaking the
+ * single-writer rule for the sake of discarding a frame at most a millisecond
+ * old. */
+
+typedef struct {
+    uint8_t  buf[MESH_MAX_FRAME];
+    uint8_t  len;
+    int16_t  rssi;
+    int8_t   snr;
+    bool     crc_ok;
+} mesh_rx_slot_t;
+
+static mesh_rx_slot_t s_rxq[MESH_RX_QUEUE_SIZE];
+/* volatile because the two contexts observe each other's index through them;
+ * byte-wide, so each load and store is atomic on this core and no critical
+ * section is needed on top. */
+static volatile uint8_t s_rxq_head;     /* written by the drain only */
+static volatile uint8_t s_rxq_tail;     /* written by the ISR only   */
+/* Frames dropped because the ring was full.  Not surfaced by ATC+MESHSTATE
+ * yet -- adding a counter field there collides with the in-flight diagnostic
+ * work on that command; wire it up once that lands. */
+static uint16_t s_rx_drop;
+
+bool mesh_rx_post(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
+                  bool crc_ok)
+{
+    uint8_t next = (uint8_t)((s_rxq_tail + 1) % MESH_RX_QUEUE_SIZE);
+    mesh_rx_slot_t *slot;
+
+    /* Bound the length before the copy, not after: the slot is MESH_MAX_FRAME
+     * and the radio reports whatever the PHY received.  mesh_handle_rx()
+     * checks the same bounds again -- it costs nothing and keeps that function
+     * correct on its own terms. */
+    if (len < MESH_HEADER_SIZE || len > MESH_MAX_FRAME) {
+        return false;
+    }
+    if (next == s_rxq_head) {
+        s_rx_drop++;
+        return false;                   /* ring full: drop the newest frame */
+    }
+
+    slot = &s_rxq[s_rxq_tail];
+    memcpy(slot->buf, buf, len);
+    slot->len    = (uint8_t)len;
+    slot->rssi   = rssi;
+    slot->snr    = snr;
+    slot->crc_ok = crc_ok;
+
+    /* Publish the slot only once it is fully written. */
+    s_rxq_tail = next;
+
+    (void)api.system.timer.start(RAK_TIMER_1, MESH_RX_DRAIN_MS, NULL);
+    return true;
+}
+
+static void mesh_rx_drain_cb(void *)
+{
+    while (s_rxq_head != s_rxq_tail) {
+        mesh_rx_slot_t *slot = &s_rxq[s_rxq_head];
+
+        mesh_handle_rx(slot->buf, slot->len, slot->rssi, slot->snr,
+                       slot->crc_ok);
+        /* Release the slot only after the handler is done with it, so a frame
+         * arriving mid-parse cannot overwrite the one being parsed. */
+        s_rxq_head = (uint8_t)((s_rxq_head + 1) % MESH_RX_QUEUE_SIZE);
     }
 }
