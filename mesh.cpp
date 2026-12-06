@@ -661,7 +661,16 @@ static void mesh_timer_cb(void *)
      * dropped by the silence gate. */
     if (mesh_is_standby()) {
         mesh_standby_tick(now);
-    } else if (mesh_is_root() && !s_root_serving) {
+    }
+    /* Deliberately not an `else if`: mesh_standby_tick() can promote us
+     * (mesh_standby_takeover -> mesh_set_root), and an else would then skip
+     * the check below on the very tick of the promotion -- mesh_state_clear()
+     * leaves s_root_serving false and s_beacon_next_ms 0, so the fresh root
+     * would beacon, sweep evictions and flood an ADDR_TABLE before its M8
+     * solo check had even been armed.  Re-testing here puts it straight into
+     * contention instead.  A standby that did not promote is not the root, so
+     * this is false for it exactly as the else-if was. */
+    if (mesh_is_root() && !s_root_serving) {
         /* A root that has not yet passed its solo check (M8) serves nothing:
          * it only probes for a rival, then asserts or stands down. */
         mesh_root_contend_tick(now);
