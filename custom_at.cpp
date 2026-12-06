@@ -413,7 +413,7 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
 		uint8_t device_id[MESH_NODE_DEVICE_ID_LEN];
 		mesh_get_counters(&c);
 		mesh_get_node_device_id(device_id);
-		atcmd_printf("%s=%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:", cmd,
+		atcmd_printf("%s=%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:", cmd,
 					 mesh_is_enabled() ? 1 : 0,
 					 mesh_is_root() ? 1 : 0,
 					 mesh_get_address(),
@@ -435,8 +435,24 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
 					 c.rx_any,
 					 c.rx_assign,
 					 c.adopt,
+					 c.tx_host,
+					 c.rx_downlink,
 					 (int)c.last_type);
 		p2p_printf_hex(device_id, sizeof(device_id));
+		{
+			/* TEMP: last unknown-device-id frame as type:src:plen:devid:last_hop:rssi:snr:age_ms. */
+			uint8_t t = 0, usrc = 0, uplen = 0, lh = 0, ud[MESH_NODE_DEVICE_ID_LEN] = {0};
+			int16_t urssi = 0;
+			int8_t usnr = 0;
+			uint32_t uage = 0;
+			if (mesh_unknown_devid_report(&t, &usrc, &uplen, ud, &lh, &urssi, &usnr, &uage)) {
+				atcmd_printf(":%d:%d:%d:", t, usrc, uplen);
+				p2p_printf_hex(ud, sizeof(ud));
+				atcmd_printf(":%d:%d:%d:%lu", lh, urssi, usnr, (unsigned long)uage);
+			} else {
+				atcmd_printf(":0:0:0:000000000000:0:0:0:0");
+			}
+		}
 		return AT_NO_STATUS;
 	}
 	return AT_PARAM_ERROR;

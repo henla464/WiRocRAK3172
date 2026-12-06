@@ -173,6 +173,15 @@ uint8_t mesh_root_alloc_count(void);
  * rather than looking like a bug. */
 uint16_t mesh_root_alloc_version(void);
 
+/* TEMP diagnostic: report the most recent JOIN_REQ / ADDR_CLAIM the root saw
+ * for a device id not in its table -- type, src, payload length, device id,
+ * last_hop, rssi, snr and age in ms.  False when none seen yet.  Remove once
+ * the ghost source is found. */
+bool mesh_unknown_devid_report(uint8_t *type, uint8_t *src, uint8_t *plen,
+                               uint8_t devid[MESH_NODE_DEVICE_ID_LEN],
+                               uint8_t *last_hop, int16_t *rssi, int8_t *snr,
+                               uint32_t *age_ms);
+
 /* Routing diagnostics. */
 uint8_t mesh_get_parent(void);          /* current parent address (0 = none)  */
 uint8_t mesh_get_hops(void);            /* hop-count to the root            */
@@ -194,6 +203,8 @@ typedef struct {
     uint16_t rx_any;        /* frames decoded off the air                  */
     uint16_t rx_assign;     /* ADDR_ASSIGN frames decoded off the air       */
     uint16_t adopt;         /* ADDR_ASSIGN frames that assigned us an addr  */
+    uint16_t tx_host;       /* host uplinks handed to the radio             */
+    uint16_t rx_downlink;   /* DATA_DOWNLINK frames delivered to the host   */
     uint8_t  last_type;     /* wire type of the last decoded frame (0xFF none) */
 } mesh_counters_t;
 

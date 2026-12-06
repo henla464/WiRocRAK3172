@@ -197,6 +197,8 @@ static uint16_t s_tx_assign;                    /* ADDR_ASSIGN queued for TX   *
 static uint16_t s_rx_any;                        /* frames decoded off the air  */
 static uint16_t s_rx_assign;                    /* ADDR_ASSIGN decoded         */
 static uint16_t s_adopt;                        /* ADDR_ASSIGN assigned to us  */
+static uint16_t s_tx_host;                      /* host uplinks handed to radio */
+static uint16_t s_rx_downlink;                  /* DATA_DOWNLINK delivered to host */
 static uint8_t  s_last_type;                    /* wire type of the last frame */
 
 /* --- Channel access (listen before talk) -------------------------------- */
@@ -237,6 +239,24 @@ static uint32_t s_claim_repeat_ms;  /* node: deferred duplicate of an event clai
 static bool     s_had_parent;       /* node: had a parent on the previous tick*/
 static uint32_t s_boot_ms;          /* root: uptime reference for RECOVER   */
 static uint32_t s_heard_ms[MESH_ADDR_MAX + 1]; /* root: last frame per addr  */
+/* Root: a duplicate-address claim (unknown device id asking for an address
+ * another device id already holds) is deferred for one sighting; only its
+ * *repeat* forces a fresh allocation, so a single garbled claim cannot latch
+ * a phantom node for a full MESH_EVICT_MS (see mesh_root_apply_claim). */
+static uint8_t  s_dup_devid[MESH_NODE_DEVICE_ID_LEN];
+static uint8_t  s_dup_addr;
+static bool     s_dup_pending;
+/* TEMP diagnostic: most recent JOIN_REQ / ADDR_CLAIM the root saw for a device
+ * id not in its table -- lets the host identify which node (last_hop) sent a
+ * corrupted id.  Remove once the ghost source is found. */
+static uint8_t  s_unk_type;             /* MESH_TYPE_JOIN_REQ / ADDR_CLAIM   */
+static uint8_t  s_unk_src;              /* header src (origin address)        */
+static uint8_t  s_unk_plen;             /* received payload length            */
+static uint8_t  s_unk_devid[MESH_NODE_DEVICE_ID_LEN];
+static uint8_t  s_unk_last_hop;
+static int16_t  s_unk_rssi;
+static int8_t   s_unk_snr;
+static uint32_t s_unk_ms;               /* 0 = none seen yet                 */
 /* Step-2/3 liveness aggregation: per-child subtree bitmap (bit a = "address a
  * is alive in that child's subtree"), when that bitmap was last received, and
  * the last time we heard the child at all.  A child is current while
@@ -404,6 +424,8 @@ static void mesh_state_clear(void)
     s_rx_any         = 0;
     s_rx_assign      = 0;
     s_adopt          = 0;
+    s_tx_host        = 0;
+    s_rx_downlink    = 0;
     s_last_type      = 0xFF;
     s_tx_next_ms     = 0;
     s_tx_backoff_ms  = MESH_TX_BACKOFF_MIN_MS;
@@ -428,6 +450,7 @@ static void mesh_state_clear(void)
     s_had_parent     = false;
     s_boot_ms        = millis();
     memset(s_heard_ms, 0, sizeof(s_heard_ms));
+    s_dup_pending = false;
     memset(s_child_bm, 0, sizeof(s_child_bm));
     memset(s_child_bm_ms, 0, sizeof(s_child_bm_ms));
     memset(s_child_heard_ms, 0, sizeof(s_child_heard_ms));
@@ -550,6 +573,9 @@ static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len)
         return false;
     }
     s_tx_ok++;
+    /* The red LED reflects host-originated ATC+SEND only; light it here too so
+     * a relay/beacon/claim/ACK hop is visible.  send_cb() clears it on TxDone. */
+    digitalWrite(LED_RED_TRANSMIT, LOW);
     /* Overhead accounting: bucket the frame's airtime as data or control. */
     mesh_wire_decode(frame, &h);
     air = mesh_frame_airtime_ms(len);
@@ -949,6 +975,8 @@ void mesh_get_counters(mesh_counters_t *out)
     out->rx_any    = s_rx_any;
     out->rx_assign = s_rx_assign;
     out->adopt     = s_adopt;
+    out->tx_host   = s_tx_host;
+    out->rx_downlink = s_rx_downlink;
     out->last_type = s_last_type;
 }
 
@@ -1526,6 +1554,43 @@ static void mesh_send_addr_assign(const uint8_t device_id[MESH_NODE_DEVICE_ID_LE
                     MESH_DEFAULT_TTL, device_id, MESH_NODE_DEVICE_ID_LEN);
 }
 
+/* TEMP diagnostic: remember the latest unknown-device-id frame so the host can
+ * read it back via MESHSTATE and identify which node (last_hop/src) sent a
+ * corrupted device id.  Remove once the ghost source is found. */
+static void mesh_note_unknown_devid(const mesh_header_t *h, uint8_t plen,
+                                    const uint8_t *devid)
+{
+    s_unk_type     = h->type;
+    s_unk_src      = h->src;
+    s_unk_plen     = plen;
+    s_unk_last_hop = h->last_hop;
+    s_unk_rssi     = s_rx_rssi;
+    s_unk_snr      = s_rx_snr;
+    memcpy(s_unk_devid, devid, MESH_NODE_DEVICE_ID_LEN);
+    s_unk_ms       = millis();
+}
+
+/* TEMP diagnostic accessor (remove with the above).  False when no
+ * unknown-device-id frame has been seen. */
+bool mesh_unknown_devid_report(uint8_t *type, uint8_t *src, uint8_t *plen,
+                               uint8_t devid[MESH_NODE_DEVICE_ID_LEN],
+                               uint8_t *last_hop, int16_t *rssi, int8_t *snr,
+                               uint32_t *age_ms)
+{
+    if (s_unk_ms == 0) {
+        return false;
+    }
+    *type     = s_unk_type;
+    *src      = s_unk_src;
+    *plen     = s_unk_plen;
+    *last_hop = s_unk_last_hop;
+    *rssi     = s_unk_rssi;
+    *snr      = s_unk_snr;
+    memcpy(devid, s_unk_devid, MESH_NODE_DEVICE_ID_LEN);
+    *age_ms   = (uint32_t)(millis() - s_unk_ms);
+    return true;
+}
+
 /* A joining node asks for an address (payload = devid, flooded).  The root
  * allocates and floods ADDR_ASSIGN; every node relays the request onward. */
 static void mesh_rx_join_req(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
@@ -1537,12 +1602,24 @@ static void mesh_rx_join_req(const mesh_header_t *h, const uint8_t *payload, uin
         /* After a restart the table is empty; give nodes a moment to re-claim
          * their flash addresses before handing addresses to fresh joiners. */
         if ((uint32_t)(millis() - s_boot_ms) >= MESH_RECOVER_MS) {
-            uint8_t addr = mesh_alloc_assign(payload);
+            uint8_t addr = mesh_alloc_lookup(payload);
+            bool is_new   = (addr == MESH_ADDR_NONE);
+
+            if (is_new) {
+                mesh_note_unknown_devid(h, plen, payload);
+                addr = mesh_alloc_assign(payload);
+            }
             if (addr != MESH_ADDR_NONE) {
-                /* A fresh address has no traffic yet; stamp it now or the
-                 * eviction backstop frees it on the very next tick whenever
-                 * this root's uptime already exceeds MESH_EVICT_MS. */
-                s_heard_ms[addr] = millis();
+                if (is_new) {
+                    /* A fresh address has no traffic yet; stamp it now or the
+                     * eviction backstop frees it on the very next tick whenever
+                     * this root's uptime already exceeds MESH_EVICT_MS.  Only a
+                     * *new* binding starts its liveness clock: a repeated
+                     * JOIN_REQ from an already-known device id must not re-stamp
+                     * it, or a node that keeps joining but never attaches would
+                     * hold its address forever instead of evicting. */
+                    s_heard_ms[addr] = millis();
+                }
                 mesh_send_addr_assign(payload, addr);
             }
         }
@@ -2183,6 +2260,7 @@ bool mesh_send_uplink(const uint8_t *payload, uint8_t len)
     if (!mesh_tx_radio_send(frame, flen)) {
         return false;
     }
+    s_tx_host++;
     /* Arm the pending entry so a lost hop is still retried by the mesh MAC
      * (implicit link ACK), independent of the host.  A direct child of the
      * root is the exception: its parent is the root, which does not forward,
@@ -2424,6 +2502,7 @@ static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload
         return;                         /* never relay: an observer is not in the tree */
     }
     if (h->dst == mesh_get_address()) {
+        s_rx_downlink++;
         mesh_deliver_to_host(payload, plen, h->src, 0);
         /* The path ends here, so there is no next hop whose forward our parent
          * could overhear; we ack the final hop ourselves, the mirror of the
@@ -2514,6 +2593,9 @@ static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload
         return;
     }
     have = mesh_alloc_lookup(payload);
+    if (have == MESH_ADDR_NONE) {
+        mesh_note_unknown_devid(h, plen, payload);
+    }
     if (have == want) {
         addr = want;                        /* already known -- nothing to do */
     } else if (have != MESH_ADDR_NONE) {
@@ -2524,17 +2606,34 @@ static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload
         addr = want;
     } else {
         /* An unknown device id claiming an address another device id already
-         * holds. Handing it a fresh address instead is what let a single
-         * corrupted claim latch a phantom node into the table for a full
-         * MESH_EVICT_MS: the garbled device id is unknown by construction, so
-         * it always took this branch and always consumed an address.
+         * holds. Two live nodes can end up holding one address when a stale
+         * flash allocation survives a root restart; the loser then re-claims
+         * that address forever and the ADDR_TABLE bitmap cannot correct it --
+         * the bit is set, by the winner, so the loser keeps believing the root
+         * still knows it.
          *
-         * A genuinely new node does not need this branch -- it joins through
-         * JOIN_REQ (mesh_rx_join_req), which allocates properly. A node whose
-         * stored address really was taken while it was away gets told so by
-         * the ADDR_TABLE it will hear, and re-joins. So the only traffic this
-         * branch uniquely served was the corrupt kind: drop it. */
-        return;
+         * A single garbled claim must not consume an address (a phantom node
+         * held for a full MESH_EVICT_MS), so defer the first sighting and only
+         * force a fresh allocation when the *same* (device id, address)
+         * repeats: a genuinely stuck node re-claims every
+         * MESH_ALIVE_INTERVAL_MS -- plus its MESH_CLAIM_REPEAT_MS duplicate --
+         * while a corrupted id does not repeat itself. */
+        if (s_dup_pending &&
+            s_dup_addr == want &&
+            memcmp(s_dup_devid, payload, MESH_NODE_DEVICE_ID_LEN) == 0) {
+            s_dup_pending = false;
+            addr = mesh_alloc_assign(payload);
+            if (addr == MESH_ADDR_NONE) {
+                return;                 /* pool exhausted: nothing to hand out */
+            }
+            s_heard_ms[addr] = millis(); /* fresh address: not silent, just new */
+            mesh_send_addr_assign(payload, addr);
+        } else {
+            memcpy(s_dup_devid, payload, MESH_NODE_DEVICE_ID_LEN);
+            s_dup_addr    = want;
+            s_dup_pending = true;
+            return;                     /* first sighting: defer, spend nothing */
+        }
     }
     /* Only now that we know which address this claim actually resolved to do
      * we touch cover and topology state. Applying these to `want` before the
