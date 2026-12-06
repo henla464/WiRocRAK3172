@@ -92,7 +92,7 @@ one field without resending the whole P2P config.)
 `ATC+MESHSTATE=?` returns
 
 ```
-MESHSTATE=<enabled>:<is root>:<own addr>:<txq>:<state>:<alloc>:<parent addr>:<hops>:<path cost>:<neighbour-count>:<epoch>:<overhead%>:<ackms>:<standby>
+MESHSTATE=<enabled>:<is root>:<own addr>:<txq>:<state>:<alloc>:<alloc ver>:<parent addr>:<hops>:<path cost>:<neighbour-count>:<epoch>:<overhead%>:<ackms>:<standby>:<tx ok>:<tx busy>:<tx assign>:<rx any>:<rx assign>:<adopt>:<tx host>:<rx downlink>:<last type>:<btaddr>:<unk type>:<unk src>:<unk plen>:<unk btaddr>:<unk last_hop>:<unk rssi>:<unk snr>:<unk age ms>
 ```
 
 with fields:
@@ -104,6 +104,10 @@ with fields:
   the radio, `0..8` (`0` = idle; `8` = full, so new frames are dropped).
 * `<state>` -- `0`=unassigned, `1`=joining, `2`=joined.
 * `<alloc>` -- number of addresses the root node has handed out.
+* `<alloc ver>` -- bumped on every real change to the root node's allocation
+  table. Two polls of `MESHSTATE` and `MESHTOPO` taken moments apart can
+  legitimately disagree on counts if the table changed between them; a differing
+  version says that is why, rather than looking like a bug.
 * `<parent addr>` -- current next hop (`0`=none).
 * `<hops>` / `<path cost>` -- route to the root node.
 * `<neighbour-count>` -- live neighbour count.
@@ -115,6 +119,28 @@ with fields:
   reading on an idle node.
 * `<ackms>` -- derived per-hop ACK timeout for the current datarate.
 * `<standby>` -- `1` when this node is a passive standby root (see *Standby root* below).
+* **Counters since the mesh was last enabled.** They separate the three ways a
+  frame can silently fail to arrive -- never transmitted, never heard, or heard
+  and then not adopted:
+  * `<tx ok>` / `<tx busy>` -- frames handed to the radio / refused by it (radio
+    busy, or listen-before-talk said busy).
+  * `<tx assign>` -- `ADDR_ASSIGN` frames queued for transmission (root node).
+  * `<rx any>` / `<rx assign>` -- frames decoded off the air / of those, how many
+    were `ADDR_ASSIGN`.
+  * `<adopt>` -- `ADDR_ASSIGN` frames that assigned **us** an address.
+  * `<tx host>` -- host uplinks handed to the radio.
+  * `<rx downlink>` -- `DATA_DOWNLINK` frames delivered to this host.
+  * `<last type>` -- wire type of the last decoded frame (`255` = none yet).
+* `<btaddr>` -- this node's own 6-byte node device id (12 hex chars), so a
+  `MESHSTATE` poll self-identifies without a second command.
+* **`<unk ...>` -- temporary diagnostic.** The most recent `JOIN_REQ` /
+  `ADDR_CLAIM` the root node saw carrying a device id that is **not** in its
+  table, as `<unk type>:<unk src>:<unk plen>:<unk btaddr>:<unk last_hop>:<unk
+  rssi>:<unk snr>:<unk age ms>` -- wire type, header `src`, received payload
+  length, the device id itself, the `last_hop` that handed it over, its RSSI/SNR,
+  and how long ago in ms. All zeros (with a zero `btaddr`) when none has been
+  seen. It exists to identify which node is emitting a corrupted device id and
+  **will be removed** once that is found, so do not build a host on it.
 
 `ATC+MESHTOPO=?` returns the topology map **this node** knows, as a single line
 with one entry per known node, entries separated by `|`:
@@ -169,6 +195,13 @@ Addresses travel in the AT interface, so the host is updated in lock-step:
 
   with fields:
 
+  * `status` -- a **bitfield**, not just the RX result. The low bits carry the
+    radio status in plain P2P (`0`=RxDone, `1`=RxTimeout, `2`=RxError); bit 7
+    (`0x80`) means **the module already sent the application ACK**, so the host
+    skips its own; and bit 6 (`0x40`, `MESH_HOST_STATUS_CRC_ERROR`) means the
+    **PHY CRC failed** -- see *CRC-failed frames* below. The host masks the bits
+    it knows, so the set is additive. In mesh mode the low bits are always `0`:
+    the CRC verdict travels in bit 6 instead.
   * `srcaddr` -- mesh source of the delivered frame (the node that injected it);
     `0` in P2P mode.
   * `btaddr` -- that node's full 48-bit device id (12 hex chars, MSB first).
@@ -177,6 +210,29 @@ Addresses travel in the AT interface, so the host is updated in lock-step:
     holds a best-effort shadow of it (see *Standby root*); both resolve via
     `mesh_lookup_device_id`. On any other node (and in P2P mode) it is six zero
     bytes. The root node uses `srcaddr` to learn which node to ACK.
+
+### CRC-failed frames
+
+The radio normally throws away a frame whose PHY CRC failed. In mesh mode it is
+handed up instead, for exactly one reason: so the WiRoc host can run its own
+Reed-Solomon ECC over a data payload the hardware would have discarded. Nothing
+about such a frame is trustworthy -- its header failed the same check its payload
+did -- so it is treated as data and nothing else:
+
+* it **feeds no state**: no neighbour table entry, no link-cost sample, no
+  liveness or cover bookkeeping, no pending ACK match, not even a dedup entry;
+* it is **never relayed**: a garbled `dst` or `hops` would inject it somewhere
+  arbitrary, and a garbled `src` would credit the wrong node;
+* only the **raw payload of a data frame addressed to us** reaches the host -- an
+  uplink if we are the root node or a standby, a downlink whose `dst` matches our
+  address -- with `MESH_HOST_STATUS_CRC_ERROR` (`0x40`) set in the `ATC+REC`
+  status byte.
+
+Delivery does consult the untrusted header for addressing, because the
+alternative is worse: handing the host every corrupt frame we overhear would make
+each relay deliver copies of other nodes' punches. A mis-addressed frame
+therefore costs the host one failed ECC attempt, which is the whole point of
+forwarding it at all.
 
 ## Wire format
 
@@ -187,20 +243,24 @@ as the sanity gate). The header is **3 bytes** (24 bits, no waste), MSB-first:
 | bits | field | notes |
 |------|-------|-------|
 | 4 | type | message type, `0`-`11` (see **Message types** below) |
-| 4 | version | protocol version (currently `1`) |
-| 4 | src | source address (0-15) |
-| 4 | dst | destination (0-15; also carries the assigned address / acked origin) |
+| 4 | last_hop | whoever physically **transmitted this copy** -- the sender's own address, set fresh at every hop, unlike `src` |
+| 4 | src | source address (0-15; the frame's logical **origin**, preserved unchanged through every relay) |
+| 4 | dst | destination (0-15; also carries the assigned address / acked origin). A beacon is always a broadcast and never uses `dst`, so it repurposes **bit 0** as the 6th bit of its payload-carried path cost |
 | 3 | hops | beacon: hop-count to the root node; data: TTL (max 4) |
 | 5 | seq | dedup key `(type,src,dst,seq)`, 32-value window |
 
 ```
-byte0 = type<<4 | version
-byte1 = src<<4  | dst
-byte2 = hops<<5 | seq
+byte0 = type<<4     | last_hop
+byte1 = src<<4      | dst
+byte2 = hops<<5     | seq
 ```
 
-`type` and `version` share the **first byte**, and `src` and `dst` the **second**,
-so each address field sits on a nibble boundary. There is no "ack requested" flag:
+`type` and `last_hop` share the **first byte**, and `src` and `dst` the **second**,
+so each address field sits on a nibble boundary. There is no protocol version
+field: the 4 bits that would carry one hold `last_hop` instead, which is what
+lets a relay learn its true one-hop neighbour no matter how many hops `src` is
+actually from it (the liveness and cover bookkeeping, and the link-quality
+sample, are all keyed on `last_hop`, never on `src`). There is no "ack requested" flag:
 whoever the frame **terminates** at answers it with an explicit `LINK_ACK` when it
 has no next hop whose forward it could overhear the way a relay node does -- the
 root node for an uplink, the target for a downlink. When the root is the other
@@ -1216,8 +1276,12 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
 * The 4-bit space caps the network at 14 non-root nodes; addresses are recycled on eviction.
 * `hops` is 3 bits (max 7 hops, we cap at 4) and `seq` is 5 bits (32-value dedup
   window, matching `MESH_DEDUP_SIZE`).
-* The beacon `cost` is 5 bits, so the path cost must stay `<= 31`: with `hops <= 4`
-  and a max link cost of 6 this holds with headroom (keep the link-cost map <= 7).
+* The beacon `cost` is **6 bits** -- the low 5 in the payload byte plus a 6th
+  smuggled into the header `dst`, which a broadcast beacon never otherwise uses --
+  so the path cost must stay `<= 63`. With `hops <= 4` and a worst link cost of
+  `MESH_LINK_COST_WORST` (9) the ceiling is 36, which fits with headroom. The 5-bit
+  payload field alone would not: it was the arrival of the cost-9 "avoid" band that
+  forced the 6th bit.
 * The beacon epoch is 3 bits, so a root-node reboot that is a multiple of 8 while a
   node was deaf is caught by the `ADDR_TABLE` bitmap miss (the node sees its bit clear
   for `MESH_TABLE_MISS_LIMIT` floods and re-joins), not by a periodic claim.
