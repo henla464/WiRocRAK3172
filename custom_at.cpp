@@ -34,6 +34,9 @@ int meshnodedeviceid_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int lbt_handler(SERIAL_PORT port, char *cmd, stParam *param);
 void send_cb(void);
 void receive_cb(rui_lora_p2p_recv_t recv_data_pkg);
+void turn_off_receive_led(void *);
+void send_pending_ack(void *);
+static bool init_one_shot_timers(void);
 static void p2p_printf_hex(uint8_t *pdata, uint16_t len);
 
 unsigned long start_send;
@@ -97,6 +100,9 @@ bool init_send_at(void)
 bool init_receive_at(void)
 {
     api.lora.registerPRecvCallback(receive_cb);
+    if (!init_one_shot_timers()) {
+        return false;
+    }
 	return api.system.atMode.add((char *)"REC",
 								 (char *)"Get a received message. Usage ATC+REC or ATC+REC=? to get data in binary (first two chars OK). ATC+REC=H to get data returned in hex. \
                         Returned message 'OK<binary data, rssi, snr, status>' or 'OK<hex data>:rssi:snr:status'. When no data to fetch 'EM' is returned",
@@ -1422,11 +1428,35 @@ void turn_off_both_led(void *)
  * so creating a timer that is still armed truncates the timer list and silently
  * takes every timer behind it with it, permanently.  Re-arming a LED timer
  * while it was still running is enough to kill the mesh tick that way. */
+/* Re-arm a one-shot that was already created at init.  The create() is
+ * deliberately NOT here: UTIL_TIMER_Create() is the one timer call with no
+ * critical section of its own, and it blanks the object's Next pointer --
+ * so creating a timer that is still linked truncates the global timer list
+ * and silently kills every timer behind it.  arm_one_shot() is called from
+ * the SUBGHZ interrupt (receive_cb, for the RX LED) as well as from the main
+ * loop, and stop-then-create is not atomic as a pair: the ISR could arm
+ * between the two and have its freshly linked object blanked.  stop() and
+ * start() each carry their own critical section (stm32_timer.c), so with
+ * create() hoisted to init the sequence below is safe from either context.
+ *
+ * `handler` stays in the signature as documentation of which handler the id
+ * is bound to -- it is fixed at init, so passing it here changes nothing. */
 static void arm_one_shot(RAK_TIMER_ID id, RAK_TIMER_HANDLER handler, uint32_t ms)
 {
+    (void)handler;
     api.system.timer.stop(id);
-    api.system.timer.create(id, handler, RAK_TIMER_ONESHOT);
     api.system.timer.start(id, ms, NULL);
+}
+
+/* Bind the one-shot timer ids to their handlers, once, from setup().  Each id
+ * carries exactly one handler for the life of the program. */
+static bool init_one_shot_timers(void)
+{
+    bool ok = true;
+
+    ok &= api.system.timer.create(RAK_TIMER_0, turn_off_receive_led, RAK_TIMER_ONESHOT);
+    ok &= api.system.timer.create(RAK_TIMER_4, send_pending_ack, RAK_TIMER_ONESHOT);
+    return ok;
 }
 
 /**

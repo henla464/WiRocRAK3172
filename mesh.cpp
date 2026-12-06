@@ -607,12 +607,19 @@ static void mesh_tx_schedule(void)
             delay += mesh_rand() % MESH_TX_FAST_JITTER_MS;
         }
     }
-    /* Stop first: creating a timer that is still armed truncates the timer
-     * list (UTIL_TIMER_Create() blanks the object's Next instead of unlinking
-     * it) and silently kills every timer behind it. */
+    /* No create() here -- RAK_TIMER_3 is created once in mesh_init().
+     * UTIL_TIMER_Create() blanks the object's Next instead of unlinking it, so
+     * creating a timer that is still linked truncates the global timer list and
+     * silently kills every timer behind it.  It is also the one timer call with
+     * no critical section of its own, while stop() and start() each have one
+     * (stm32_timer.c).  This function runs in both contexts -- the SUBGHZ
+     * interrupt via mesh_tx_enqueue(), and the main loop via mesh_tx_fast_cb()
+     * -- and stop-then-create is not atomic as a pair: the ISR could arm
+     * between our stop and our create, and the create would then blank the
+     * object it had just linked.  With create() hoisted out, the surviving
+     * stop/start pair is safe from either context. */
     api.system.timer.stop(RAK_TIMER_3);
-    if (api.system.timer.create(RAK_TIMER_3, mesh_tx_fast_cb, RAK_TIMER_ONESHOT) &&
-        api.system.timer.start(RAK_TIMER_3, delay, NULL)) {
+    if (api.system.timer.start(RAK_TIMER_3, delay, NULL)) {
         s_tx_fast_armed = true;
     }
 }
@@ -831,10 +838,22 @@ static void mesh_timer_cb(void *)
     }
 }
 
+/* Bind the mesh timer ids to their handlers, once, from mesh_init().  Both ids
+ * keep the same handler and mode for the life of the program, so the arming
+ * paths below only ever stop() and start() -- see mesh_tx_schedule() for why
+ * create() must not sit in a path the radio ISR can reach. */
+static bool mesh_timers_create(void)
+{
+    bool ok = true;
+
+    ok &= api.system.timer.create(RAK_TIMER_2, mesh_timer_cb, RAK_TIMER_PERIODIC);
+    ok &= api.system.timer.create(RAK_TIMER_3, mesh_tx_fast_cb, RAK_TIMER_ONESHOT);
+    return ok;
+}
+
 static void mesh_timer_start(void)
 {
     api.system.timer.stop(RAK_TIMER_2);
-    api.system.timer.create(RAK_TIMER_2, mesh_timer_cb, RAK_TIMER_PERIODIC);
     api.system.timer.start(RAK_TIMER_2, MESH_TIMER_PERIOD_MS, NULL);
 }
 
@@ -1097,13 +1116,18 @@ bool mesh_init(void)
          * We don't force a flash write here; it happens on the first change. */
         mesh_config_defaults();
     }
+    /* Report a timer-create failure through the return value rather than
+     * bailing out: the rest of the init still has to run, or the module is
+     * left half-configured for a caller that ignores the result. */
+    bool ok = mesh_timers_create();
+
     mesh_state_clear();
     mesh_apply_role();
     mesh_update_state();
     if (mesh_is_enabled()) {
         mesh_timer_start();
     }
-    return true;
+    return ok;
 }
 
 bool mesh_is_enabled(void)
