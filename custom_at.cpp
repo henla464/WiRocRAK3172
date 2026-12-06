@@ -1459,6 +1459,20 @@ static bool init_one_shot_timers(void)
     return ok;
 }
 
+/* Largest payload ATC+SEND accepts, in bytes.  The AT line buffer is
+ * CLI_BUFFER_SIZE (2048), and at_check_hex_param() -> StrToHex() writes
+ * strlen/2 bytes into the destination regardless of how big it actually is, so
+ * the AT layer provides no bound of its own -- this is the bound.  It is also
+ * what keeps the uint8_t length casts below exact: a payload of 256 bytes used
+ * to wrap to length 0 and go out as a header-only frame.
+ *
+ * lora_data is sized from this, so raising the cap cannot leave the buffer
+ * behind.  Note the mesh payload limit is lower still (MESH_MAX_FRAME -
+ * MESH_HEADER_SIZE = 61), and mesh_send_uplink()/mesh_send_downlink() enforce
+ * that themselves -- a 62..64 byte payload is accepted here and then refused
+ * by the mesh path. */
+#define WIROC_SEND_MAX_BYTES 64
+
 /**
  * @brief Send data in P2P mode with the provided payload
  *
@@ -1474,7 +1488,7 @@ int send_handler(SERIAL_PORT port, char *cmd, stParam *param)
     uint8_t destAddr = MESH_ADDR_NONE;
     char *hexParam;
     uint32_t datalen;
-    uint8_t lora_data[256];
+    uint8_t lora_data[WIROC_SEND_MAX_BYTES];
     bool sentOK;
 
     start_send = millis();
@@ -1500,11 +1514,16 @@ int send_handler(SERIAL_PORT port, char *cmd, stParam *param)
         hexParam = param->argv[1];
     }
 
+    datalen = strlen(hexParam);
+    if (datalen > sizeof(lora_data) * 2)
+    {
+        return AT_PARAM_ERROR;          /* checked before the pins are driven */
+    }
+
     digitalWrite(LED_RED_TRANSMIT, LOW);
     // indicate radio is sending
     digitalWrite(LORA_AUX, LOW);
 
-    datalen = strlen(hexParam);
     if (0 != at_check_hex_param(hexParam, datalen, lora_data))
     {
         digitalWrite(LORA_AUX, HIGH);
