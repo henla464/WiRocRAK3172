@@ -1596,6 +1596,14 @@ static void mesh_note_link_quality(mesh_route_neighbor_t *n, int8_t snr,
 
 static mesh_route_neighbor_t *mesh_neighbor_find(uint8_t addr)
 {
+    /* MESH_ADDR_NONE is how a slot says "empty", so searching for it would
+     * match the first free slot and hand the caller a phantom neighbour to
+     * write link quality into -- which the next real neighbour then inherits
+     * as its own history (mesh_note_link_quality sees a non-zero last_ms and
+     * skips its first-sample branch).  Address 0 is never a sender. */
+    if (addr == MESH_ADDR_NONE) {
+        return NULL;
+    }
     for (uint8_t i = 0; i < MESH_NEIGHBOR_MAX; i++) {
         if (s_neigh[i].addr == addr) {
             return &s_neigh[i];
@@ -1607,10 +1615,19 @@ static mesh_route_neighbor_t *mesh_neighbor_find(uint8_t addr)
 /* Find a slot for `addr`, evicting the oldest neighbour when full. */
 static mesh_route_neighbor_t *mesh_neighbor_obtain(uint8_t addr)
 {
-    mesh_route_neighbor_t *n = mesh_neighbor_find(addr);
+    mesh_route_neighbor_t *n;
     mesh_route_neighbor_t *oldest = &s_neigh[0];
     uint8_t i;
 
+    /* No slot is ever claimed for MESH_ADDR_NONE: that is the empty marker, so
+     * such an entry stays invisible to every consumer (routing, the neighbour
+     * count, the staleness sweep) while still holding live timestamps -- it
+     * would be handed straight back out as "free" and corrupt whichever real
+     * neighbour landed on it next. */
+    if (addr == MESH_ADDR_NONE) {
+        return NULL;
+    }
+    n = mesh_neighbor_find(addr);
     if (n != NULL) {
         return n;
     }
@@ -1865,7 +1882,15 @@ static void mesh_emit_beacon(void)
         mesh_send_flood(MESH_TYPE_BEACON, 0, 0, payload, MESH_BEACON_LEN);
         return;
     }
-    if (s_route.parent_addr != MESH_ADDR_NONE) {
+    /* Having a parent is not enough: we must also have an address to beacon
+     * under.  A node still in MESH_STATE_JOINING can hold a parent --
+     * mesh_route_select() only rejects a candidate equal to our own address,
+     * which is 0 while we are unassigned -- and would then advertise itself as
+     * a parent candidate with src = 0, i.e. MESH_ADDR_NONE.  Nothing can route
+     * through that, and on every listener it lands in a slot that reads as
+     * empty (see mesh_neighbor_obtain). */
+    if (s_route.parent_addr != MESH_ADDR_NONE &&
+        mesh_get_address() != MESH_ADDR_NONE) {
         uint8_t cost_hi = (uint8_t)((s_route.self_cost >> 5) & 0x01);
 
         payload[0] = (uint8_t)(((s_root_epoch & 0x07) << 5) |
