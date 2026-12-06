@@ -178,7 +178,10 @@ Addresses travel in the AT interface, so the host is updated in lock-step:
   non-root mesh node use. A non-zero `dest` is honoured **only by the root node**
   as a downlink to that node; on a non-root it is ignored and the payload goes
   to the root node anyway. The legacy single-parameter form `ATC+SEND=<hexpayload>`
-  stays valid (`dest=0`).
+  stays valid (`dest=0`). The payload is capped at **64 bytes** (128 hex chars);
+  anything longer is `AT_PARAM_ERROR`. Note the mesh's own payload limit is lower
+  (`MESH_MAX_FRAME - MESH_HEADER_SIZE` = 61), so 62..64 bytes is accepted by the
+  AT layer and then refused by the mesh path.
   In **both** modes a send the radio refuses (busy) is reported back as
   `AT_BUSY_ERROR`; the host backs off and resends (see "Channel access"). In mesh
   mode a node that cannot hand a payload to the mesh at all -- no address, or an
@@ -311,7 +314,15 @@ Two frames key differently:
   `src` is `0` for all of them. It is deduped on an 8-bit hash of the node device
   id instead of `(src, seq)`, so two distinct joiners are not mistaken for each
   other.
-* `BEACON` is link-local and never relayed, so it is **not** deduped at all.
+* `BEACON`, `ROOT_QUERY` and `ROOT_ANNOUNCE` are **not deduped at all**. All
+  three travel exactly one hop -- a beacon by definition, the two root-conflict
+  types because they go out at TTL 1 and neither handler relays them -- so no
+  echo of them can return for a dedup entry to suppress. For the root-conflict
+  pair the entry was actively harmful: both rival roots transmit as `src` 1 and
+  both start their sequence counter at 0, so the key each root recorded for its
+  **own** query matched the rival's identically-numbered one and dropped it, for
+  the full `MESH_DEDUP_MS` -- during exactly the probe that exists to make the two
+  roots hear each other.
 
 A node also records its own outbound floods as "seen" the moment it transmits, so
 the copies echoed back to it are ignored and cannot start a loop.
@@ -325,14 +336,14 @@ header is **not** repeated in the payload (header-field reuse).
 
 | id | type | on-air size (bytes) | delivery | payload | purpose |
 |----|------|-----------------|----------|---------|---------|
-| 0 | `BEACON` | 4 | link-local, not relayed, not deduped | `epoch[3]\|cost[5]` (1 byte); header `hops` = hop-count to the root node | Liveness and routing advertisement. Emitted on an adaptive interval by the root node and by any node that has a parent. Neighbours use it to select a parent and to detect a node going quiet. |
+| 0 | `BEACON` | 4 | link-local, not relayed, not deduped | `epoch[3]\|cost[5]` (1 byte); header `hops` = hop-count to the root node | Liveness and routing advertisement. Emitted on an adaptive interval by the root node and by any node that has **both a parent and an address** -- a node still joining can already have selected a parent, and beaconing then would advertise it as a parent candidate under `src` 0, which nothing can route through. Neighbours use it to select a parent and to detect a node going quiet. |
 | 1 | `JOIN_REQ` | 9 | flooded | `devid[6]`; `src` = 0 | An unassigned node asks the root node for an address, retrying with backoff until assigned. Because `src` is 0, it is deduped on its node device id instead of `(src,seq)`. |
 | 2 | `ADDR_ASSIGN` | 9 | flooded | `devid[6]`; **assigned address in header `dst`** | The root node's answer to a `JOIN_REQ` (and its re-assertion after an `ADDR_CLAIM`). The node whose node device id matches adopts and persists the address. A node that sees its own address given to a *different* node device id relinquishes it. |
 | 3 | `ADDR_TABLE` | 5 | flooded (relayed by relay nodes only) | `occupied_bitmap[2]` (16-bit; the root-node bit is always set) | The root node floods its occupied-address bitmap whenever the table **changes** (debounced) and as a slow periodic backstop, so nodes can reconcile. A node that sees its own bit clear for `MESH_TABLE_MISS_LIMIT` intervals relinquishes its address and re-joins. A leaf node does not relay it (see "Flood relay"). |
 | 4 | `DATA_UPLINK` | 3 + N | unicast hop-by-hop (`src` = origin, `dst` = parent) | WiRoc payload (N bytes) | A WiRoc payload travelling toward the root node. Each relay node dedups `(type,src,dst,seq)`, decrements the TTL and forwards to its parent. |
 | 5 | `DATA_DOWNLINK` | 3 + N | steered hop-by-hop down the tree (`dst` = target) | WiRoc payload (N bytes) | A WiRoc payload from the root node to one specific node. The target delivers it to its host; any other node re-broadcasts it one hop further **only when one of its children's subtree bitmaps covers the target**, so the frame follows the single branch that leads to the target (`depth(target)` transmissions) instead of flooding the tree. Each hop of that path is retried on its own (`MESH_LINK_RETRIES` times): a relay node clears its pending by overhearing the next hop carry the frame on, and the target -- which has no next hop -- answers with a `LINK_ACK` of its own (see *MAC / link reliability*). |
 | 6 | `LINK_ACK` | 4 | single hop, never relayed (`dst` = the acked origin, used as the match key) | `acked_seq[1]`; **acked origin in header `dst`** | Explicit per-hop ACK, emitted by whichever node the frame **terminates** at, since that node has no next hop whose forward it could overhear: the root node for a `DATA_UPLINK`, the target for a `DATA_DOWNLINK`. It names the origin of the frame it acks in the header `dst` -- which is what the origin's pending is keyed to, so one matcher serves both directions even though the named origin may be many hops away and never receives the frame itself. It is skipped for a frame that crossed no relay (**a direct child of the root node**, the only frame that arrives at the full TTL): that single hop is confirmed by the application-layer ACK instead. Relay nodes use the implicit ACK. |
-| 7 | `ADDR_CLAIM` | 10 | rootward unicast (flood fallback) | `devid[6]\|parent[1]`; **own address already in header `src`** | A node (re)announces its flash-stored address and binds it to its node device id, so a restarted root node can rebuild its RAM-only table; the trailing byte reports its **current parent** (`0`=none), so a claim doubles as a parent report for the topology map. **Event-driven** -- sent on a new boot epoch, on boot, on re-attach, on a parent change, and when the depth >= 2 liveness watchdog sees our parent stop covering us -- and re-sent every `MESH_ALIVE_INTERVAL_MS` as a backstop while it has a parent. Rootward hop-by-hop toward the parent; a node with no route yet -- or a relay node that has lost its own parent -- floods it instead, and repeats that flood every `MESH_JOIN_INTERVAL_MAX_MS` until a parent is back. |
+| 7 | `ADDR_CLAIM` | 10 | rootward unicast (flood fallback) | `devid[6]\|parent[1]`; **own address already in header `src`** | A node (re)announces its flash-stored address and binds it to its node device id, so a restarted root node can rebuild its RAM-only table; the trailing byte reports its **current parent** (`0`=none), so a claim doubles as a parent report for the topology map. **Event-driven** -- sent on a new boot epoch, on boot, on re-attach, on a parent change, and when the depth >= 2 liveness watchdog sees our parent stop covering us -- and re-sent every `MESH_ALIVE_INTERVAL_MS` as a backstop while it has a parent. Rootward hop-by-hop toward the parent; a node with no route yet -- or a relay node that has lost its own parent -- floods it instead, and repeats that flood from `MESH_JOIN_INTERVAL_MAX_MS`, doubling up to `MESH_RECLAIM_MAX_MS`, until a parent is back. |
 | 8 | `ADDR_ALIVE` | 5 | single hop to the parent (absorbed, never forwarded) | `subtree_bitmap[2]` (16-bit; bit `a` = "address `a` is alive in my subtree") | Periodic liveness **aggregate**, so the root node does not evict a deep idle node (whose beacon is link-local and never reaches it). Each node sets its own bit and ORs in the bitmap reported by each of its children, so **one frame covers a whole subtree**; the parent absorbs it and does not forward it, so the union of the root node's direct children's bitmaps covers every non-root node each round. **Only a relay node sends one** (a leaf is covered by its parent from its beacon); the root node refreshes last-heard for **every** set bit. Sent while the node holds a parent. |
 | 9 | `TOPOLOGY` | 4 + 2K | rootward unicast (`dst` = parent) | `parent[1]\|{addr[1]\|cost[1]}*` (K neighbours) | The reporting node's view of the graph: its current parent and the neighbours it hears, each with its link cost. **Event-driven** (attach / re-parent) plus a slow backstop; **best-effort** (the backstop recovers a loss). Every node on its rootward path absorbs it, so the root node sees the whole network and a relay node sees its own subtree; a relay node also forwards it one hop rootward. Read the local view with `ATC+MESHTOPO?`. |
 | 10 | `ROOT_QUERY` | 9 | broadcast (single hop, not relayed) | `devid[6]`; `src` = 1 | A (re)booting root asks "is another root already here?" -- see **Root conflict** below. |
@@ -351,7 +362,11 @@ so it is used as the "invalid / out of range" bound when validating a frame.
 ## Join / address assignment
 
 1. A node with no stored address enters **JOINING** and floods
-   `JOIN_REQ{ devid[6] }` from the mesh timer (start ~3 s, backing off to 15 s).
+   `JOIN_REQ{ devid[6] }` from the mesh timer, starting at
+   `MESH_JOIN_INTERVAL_MS` (3 s) and adding that much per attempt up to
+   `MESH_RECLAIM_MAX_MS` (60 s). `MESH_JOIN_INTERVAL_MAX_MS` (15 s) is only the
+   first plateau of that ramp, not its ceiling: a node with nobody in range has
+   to taper off rather than flood at a flat rate forever.
    The `devid` is the **6-byte host-provisioned node device id** (see
    `ATC+MESHNODEDEVICEID`); it is *not* a secret, only used to correlate an
    assignment back to the requester. A node with no node device id set never
@@ -370,7 +385,8 @@ truth for their own address via flash (see *Recovery*).
 
 ## Routing and the link-quality metric
 
-All routable nodes emit a **beacon** advertising
+All routable nodes -- the root node, and any node holding both an address and a
+parent -- emit a **beacon** advertising
 `path cost = link_cost(self,parent) + parent.path_cost` and their hop-count (a
 leaf node advertises at a reduced rate -- see "Adaptive beacon" below). A
 node picks as parent the neighbour minimising `link_cost + n.path_cost`. A
@@ -396,15 +412,30 @@ The link cost is a **margin over the current spreading factor's LoRa demodulatio
 floor** (which depends on SF, not bandwidth), so the metric stays meaningful when
 the datarate is retuned:
 
-| SF | demod floor | cost 1 (good) | cost 2 (fair) | cost 3 (poor) | cost 6 (avoid) |
-|----|-------------|---------------|---------------|---------------|----------------|
-| 5  | -2.5 dB | margin >= 12.5 dB, or SNR >= +7 dB * | >= 7.5 dB | >= 2.5 dB | below |
-| 6  | -5.0 dB | margin >= 12.5 dB | >= 7.5 dB | >= 2.5 dB | below |
-| 7  | -7.5 dB | margin >= 12.5 dB | >= 7.5 dB | >= 2.5 dB | below |
-| 8  | -10.0 dB | margin >= 12.5 dB | >= 7.5 dB | >= 2.5 dB | below |
+| margin over the floor | cost |
+|---|---|
+| >= 10.0 dB, **or** SNR >= +7 dB * | 1 (good) |
+| >= 7.5 dB | 2 |
+| >= 5.0 dB | 3 |
+| >= 2.5 dB | 4 |
+| >= 0 dB (at the floor) | 5 |
+| >= -2.5 dB (just below it) | 6 |
+| below that | `MESH_LINK_COST_WORST` = **9** (avoid) |
 
-\* The SX1262's SNR report saturates near +8 dB, so at SF5 the 12.5 dB margin is
-unmeasurable and the meter's ceiling itself has to count as the top band.
+with the floor per spreading factor:
+
+| SF | 5 | 6 | 7 | 8 | other |
+|----|---|---|---|---|-------|
+| demod floor | -2.5 dB | -5.0 dB | -7.5 dB | -10.0 dB | treated as SF7 |
+
+\* The SX1262's SNR report was **field-observed to saturate near +7 dB**, below
+the chip's nominal ~+8 dB ceiling, so the meter's own ceiling counts as the top
+band at **every** SF -- not just at SF5 where the arithmetic alone would demand
+it. The bands sit one 2.5 dB step below the original design: field use showed
+that a 12.5 dB margin was essentially unreachable even at close range, while
+10.0 dB was confirmed achievable, so the top band moved rather than going
+unused. The jump from 6 to 9 is deliberate -- a link below the demodulation floor
+should lose to two good hops, not merely rank after them.
 
 Since SNR cannot rank two links once both sit at the meter's ceiling, the
 per-neighbour **RSSI** is smoothed the same way and used as the **final
@@ -415,9 +446,23 @@ above the saturation point it ranks distance, not reliability.
 
 Because the metric is a summed cost, a **2-hop all-good path (cost 2) beats a weak
 direct link (cost 6)**: the node deliberately chooses the extra reliable hop.
-Parent switching requires a hysteresis margin to avoid flapping, and a stale parent
-(no beacon for `3x` the current interval) is dropped immediately -- as is one that
-has become ineligible by reaching the hop limit, which the margin does not protect.
+Parent switching requires a hysteresis margin to avoid flapping, and a stale
+parent is dropped immediately -- as is one that has become ineligible by reaching
+the hop limit, which the margin does not protect. **Staleness is measured against
+the neighbour's own pace, never ours**: our interval restarts at
+`MESH_BEACON_FAST_MS` every time we re-attach, while the node we attached to may
+have backed off to `MESH_BEACON_MAX_MS`, so judging it by our fresh pace would
+drop a healthy parent within seconds. The bound tolerates two missed beacons, but
+*projected forward* rather than multiplied off the last gap: while a neighbour is
+still backing off each gap is double the last, so a bound built from the previous
+one would trip before the next beacon was even due. The node predicts the next
+two gaps, caps each at `MESH_BEACON_LEAF_MAX_MS` (the **leaf** ceiling, since a
+leaf neighbour cannot be told from a relay in advance), sums them and pads 50% for
+the sender's own jitter. One beacon past the first predicted gap -- well before
+eviction -- the neighbour's `link_cost` is also clamped to the worst band: silence
+is bad news rather than neutral, and a cost that was last sampled from an actually
+received frame otherwise stays frozen at its last-known-good value right up to the
+eviction cliff.
 
 ### Uplink
 
@@ -551,6 +596,34 @@ A **link ACK** goes through the check as well. Being queued it is retried rather
 than lost, but a retry costs the sender's pending slot -- keep the limit clear of
 the level your own frames arrive at on a quiet channel.
 
+## Receive path
+
+The radio receive callback runs **inside the SUBGHZ interrupt**: the RUI driver
+calls it inline from its IRQ handler, not from a deferred task. Everything else
+in the mesh -- the housekeeping tick, the transmit drains, the AT handlers --
+runs in main-loop context, because RUI's timer dispatcher and AT parser both hand
+their work to the main event queue.
+
+So a frame is **not** parsed where it arrives. `mesh_rx_post()` copies it into a
+short ring (`MESH_RX_QUEUE_SIZE`) and arms a one-shot timer; the drain parses it
+`MESH_RX_DRAIN_MS` later, in the same context as everything else. That is what
+makes the module's state single-threaded: without it the interrupt and the main
+loop both mutated the neighbour table, the route, the pending slots, the transmit
+queue, the dedup ring, the liveness and topology tables, the sequence counters and
+the allocator, with nothing between them.
+
+The ring is a single-producer / single-consumer queue -- only the interrupt writes
+the tail, only the drain writes the head -- so it needs no critical section. A
+frame dropped because the ring was full is counted internally; the ring cannot
+realistically fill, since the shortest mesh frame's airtime at this datarate is
+tens of milliseconds and the drain runs within one.
+
+Two things follow from this that are worth knowing. The cost is ~1 ms of extra
+receive latency, which is nothing against a 500 ms link-ACK floor. And the root
+node's application ACK -- which runs listen-before-talk and `psend()` -- now goes
+out from the main loop rather than from inside the receive interrupt, as the
+plain-P2P punch auto-ACK already did.
+
 ## MAC / link reliability
 
 Every mesh unicast is remembered until the next hop is seen to carry it on. A node holds
@@ -616,8 +689,11 @@ has no neighbour at all it keeps listening until beacons return.
   it would hand it out again. Only a node with
   no route yet (just booted / parent lost), or a relay node that has lost its own
   parent, falls back to flooding it.  While a node holds an address but has **no
-  route**, that flood repeats every `MESH_JOIN_INTERVAL_MAX_MS` until a parent is
-  back.  It has to: with no parent it emits no beacon, no aggregate and no
+  route**, that flood repeats from `MESH_JOIN_INTERVAL_MAX_MS` and **doubles up to
+  `MESH_RECLAIM_MAX_MS`** until a parent is back -- it cannot stay at the short
+  rate, because a routeless claim also re-triggers every in-range listener's
+  beacon-acceleration reaction, and a lone node retrying forever would pin them
+  all at the fast interval indefinitely.  It has to repeat at all because: with no parent it emits no beacon, no aggregate and no
   topology report, and a radio that has just refused a frame (busy) is left in
   standby with receive disarmed -- so a node that simply waited would be silent
   and deaf for good.
@@ -649,9 +725,18 @@ has no neighbour at all it keeps listening until beacons return.
   parent aggregate has to be missing for `MESH_MONITOR_TIMEOUT_MS` (1.5x the aggregate
   interval), and each re-claim is rate-limited to one per interval so a marginal link
   cannot storm. A depth-1 node is exempt: the root node hears its beacon directly.
-* The root node rebuilds its table from the claims: it adopts the claimed address when
-  free, re-asserts its own assignment when the node device id is already known, and
-  hands out a fresh address when the claimed one is already taken.
+* The root node rebuilds its table from the claims: it adopts the claimed address
+  when free, and re-asserts its own assignment when the node device id is already
+  known. An **unknown** device id claiming an address another device id already
+  holds is **deferred for one sighting** and only forced onto a fresh address when
+  the *same* (device id, address) pair repeats. Both outcomes are real: two live
+  nodes can end up on one address when a stale flash allocation survives a root
+  restart, and the loser would otherwise re-claim forever -- the `ADDR_TABLE`
+  bitmap cannot correct it, because the bit *is* set, by the winner. But a single
+  garbled device id must not consume an address either, since that latches a
+  phantom node for a full `MESH_EVICT_MS`. A genuinely stuck node re-claims every
+  `MESH_ALIVE_INTERVAL_MS` plus its `MESH_CLAIM_REPEAT_MS` duplicate, so it
+  repeats; a corruption does not.
 * Routing rebuilds on its own: the root node is beaconing again within one interval and
   routing state is node-side.
 
@@ -823,11 +908,15 @@ All intervals live in `mesh.h` and can be adjusted without touching logic:
 
 | Constant | Default | Purpose |
 |----------|---------|---------|
-| `MESH_BEACON_FAST_MS` | 1000 | fast beacon interval (start / after any topology change / root node recovering) |
+| `MESH_BEACON_FAST_MS` | 2000 | fast beacon interval (start / after any topology change / root node recovering) |
 | `MESH_BEACON_MAX_MS` | 90000 | adaptive beacon back-off ceiling (interval doubles while stable) |
 | `MESH_BEACON_LEAF_MULT` | 3 | a leaf node beacons at this multiple of its back-off interval |
 | `MESH_RELAY_HOLD_MS` | 400000 | a node counts as a relay node while a child declared itself to it within this window (>= `MESH_ALIVE_INTERVAL_MS` so liveness aggregates keep it refreshed) |
-| `MESH_JOIN_INTERVAL_MS` / `MESH_JOIN_INTERVAL_MAX_MS` | 3000 / 15000 | join backoff |
+| `MESH_JOIN_INTERVAL_MS` / `MESH_JOIN_INTERVAL_MAX_MS` | 3000 / 15000 | join backoff: step size, and the **first plateau** of the ramp (not its ceiling -- see `MESH_RECLAIM_MAX_MS`) |
+| `MESH_RECLAIM_MAX_MS` | 60000 | ceiling shared by the `JOIN_REQ` ramp and the routeless `ADDR_CLAIM` backoff, for a node with nobody in range |
+| `MESH_DIRECT_CLAIM_HOLD_MS` | 15000 | how long a directly-proven path (data traffic's own `last_hop`, or a child's single-hop `ADDR_ALIVE`) outranks a periodic aggregate's *reported* bits about the same address |
+| `MESH_BEACON_LEAF_MAX_MS` | derived (270000) | `MESH_BEACON_MAX_MS` x `MESH_BEACON_LEAF_MULT`: the real worst-case gap between beacons from **any** neighbour, which both the staleness bound and observed-gap tracking are sized against |
+| `MESH_RX_QUEUE_SIZE` / `MESH_RX_DRAIN_MS` | 4 / 1 | received frames queued for parsing, and the delay before the drain runs (see *Receive path*) |
 | `MESH_TABLE_INTERVAL_MS` | 300000 | ADDR_TABLE flood backstop period (a table change also triggers an immediate flood) |
 | `MESH_TABLE_DEBOUNCE_MS` | 500 | window that coalesces table changes into one ADDR_TABLE flood |
 | `MESH_CLAIM_REPEAT_MS` | 10000 | an event-driven ADDR_CLAIM is repeated once after this delay (claims are unacked end to end) |
@@ -856,7 +945,8 @@ All intervals live in `mesh.h` and can be adjusted without touching logic:
 **Adaptive beacon.** Each node's beacon interval starts at `MESH_BEACON_FAST_MS`
 and **doubles per stable interval** up to `MESH_BEACON_MAX_MS`, and is **reset to
 fast** on join, re-attach, parent change, epoch change or when a better candidate
-appears. Parent staleness is `3x` the *current* interval. The root node keeps its
+appears. Parent staleness is measured from the *neighbour's* observed pace, not
+ours (see *Routing and the link-quality metric*). The root node keeps its
 `MESH_RECOVER_MS` fast window after boot, then backs off too. Trade-off (accepted):
 failure detection slows down once backed off.
 
@@ -906,6 +996,9 @@ The firmware computes airtimes from the live radio parameters
 (`service_lora_p2p_get_sf()/_get_bandwidth()`) using
 `Tsym = 2^SF / BW` and
 `n = 8 + max(ceil((8L - 4SF + 28 + 16)/(4(SF - 2DE))), 0) * (CR + 4)`.
+At **SF5 and SF6** the SX126x drops the `+8` from that numerator (20 header bits,
+not 28) and the preamble carries 6.25 rather than 4.25 extra symbols; the
+implementation special-cases both, so the figures below hold across the range.
 For the frame sizes (CR 4/5, preamble 8, CRC on), approximate airtimes are:
 
 | on-air frame | bytes | SF5 | SF6 | SF7 | SF8 |
@@ -1180,6 +1273,7 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
 | `mesh_wire.h` / `mesh_wire.cpp` | pure 3-byte header codec (host-tested) |
 | `mesh_alloc.h` / `mesh_alloc.cpp` | pure root-node address allocator (host-tested) |
 | `mesh_route.h` / `mesh_route.cpp` | pure link metric + parent selection (host-tested) |
+| `lbt.h` / `lbt.cpp` | listen-before-talk: boot noise-floor estimate, adaptive threshold (the step function is host-tested) |
 | `custom_at.cpp` | AT integration (`MESH`/`ACTIVEROOT`/`STANDBYROOT`/`MESHSTATE`/`MESHTOPO`, `SEND`/`REC`) |
 | `MessageQueue.h` | `SourceAddr` carried from RX to `ATC+REC` |
 | `test/` | host `g++` unit tests for the pure modules |
@@ -1188,9 +1282,9 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
 
 * **Host unit tests** (no target needed):
   `g++ -std=c++17 -Wall -Wextra -I. test/mesh_wire_test.cpp mesh_wire.cpp -o /tmp/t && /tmp/t`
-  (same for `mesh_alloc_test`, `mesh_route_test`).
-* **Build check** against the real target flags: compile the sketch sources with
-  `-fsyntax-only` using the generated `compile_commands.json`.
+  (same for `mesh_alloc_test`, `mesh_route_test`, `lbt_adapt_test`).
+* **Build check** against the real target flags:
+  `arduino-cli compile -b rak_rui_wiroc:stm32:WisDuoRAK3172TBoard .`
 * **Lab, 2 devices**: set a node device id on each (`ATC+MESHNODEDEVICEID=<12 hex>`), enable mesh,
   designate one as the root node -> the other node joins and is assigned an address; its
   `ATC+SEND` arrives at the root node's `ATC+REC` with `srcaddr` = its own address; an
