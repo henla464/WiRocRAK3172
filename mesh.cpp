@@ -1431,6 +1431,29 @@ static uint8_t mesh_node_device_id_hash8(const uint8_t device_id[MESH_NODE_DEVIC
 
 /* Record a frame we are about to transmit as "seen", so copies relayed back
  * to us (floods echo) are ignored and cannot loop. */
+/* Frames that travel exactly one hop are never deduped: a beacon by
+ * definition, ROOT_QUERY / ROOT_ANNOUNCE because they go out at TTL 1 and
+ * neither handler relays them, so no echo of them can ever come back for a
+ * dedup entry to suppress.
+ *
+ * For the two root-conflict types the entry was worse than useless.  Both
+ * rival roots transmit as src = MESH_ROOT_ADDR and both start s_bcast_seq at
+ * 0, so the key each root recorded for its *own* query via mesh_mark_seen()
+ * was byte-for-byte the key of the rival's query -- and dropped it, for the
+ * full MESH_DEDUP_MS, which dwarfs the MESH_ROOT_QUERY_WINDOW_MS the
+ * handshake has to complete in.  The two roots could not hear each other
+ * during exactly the probe that exists to make them hear each other.
+ *
+ * Both handlers are idempotent (compare device ids, then stand down or assert
+ * and answer), so re-processing a retry is free -- and on a lossy link it is
+ * the point. */
+static bool mesh_type_is_link_local(uint8_t type)
+{
+    return type == MESH_TYPE_BEACON ||
+           type == MESH_TYPE_ROOT_QUERY ||
+           type == MESH_TYPE_ROOT_ANNOUNCE;
+}
+
 static void mesh_mark_seen(uint8_t type, uint8_t src, uint8_t dst, uint8_t seq,
                            const uint8_t *payload)
 {
@@ -1438,7 +1461,7 @@ static void mesh_mark_seen(uint8_t type, uint8_t src, uint8_t dst, uint8_t seq,
         if (payload != NULL) {
             (void)mesh_dedup_check(type, mesh_node_device_id_hash8(payload), dst, seq);
         }
-    } else if (type != MESH_TYPE_BEACON) {
+    } else if (!mesh_type_is_link_local(type)) {
         (void)mesh_dedup_check(type, src, dst, seq);
     }
 }
@@ -3240,13 +3263,13 @@ void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi, int8_t snr,
     }
 
     /* Dedup flooded frames on (src,seq).  JOIN_REQ carries src=0 (unassigned)
-     * so it is keyed on a hash of its node device id instead; beacons are link-local
-     * and never deduped. */
+     * so it is keyed on a hash of its node device id instead; the link-local
+     * types are never deduped (see mesh_type_is_link_local). */
     if (h.type == MESH_TYPE_JOIN_REQ) {
         if (plen < MESH_NODE_DEVICE_ID_LEN || mesh_dedup_check(h.type, mesh_node_device_id_hash8(payload), h.dst, h.seq)) {
             return;                     /* too short or duplicate */
         }
-    } else if (h.type != MESH_TYPE_BEACON) {
+    } else if (!mesh_type_is_link_local(h.type)) {
         if (mesh_dedup_check(h.type, h.src, h.dst, h.seq)) {
             return;                     /* duplicate */
         }
