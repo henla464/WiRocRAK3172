@@ -28,8 +28,12 @@ typedef struct LoraMessage
 
 struct MessageQueue {
 	LoraMeessage_t MessageQueue_items[MESSAGEQUEUE_SIZE];
-	int8_t MessageQueue_front;
-	int8_t MessageQueue_rear;
+	/* volatile: these two are how one context tells another the queue is
+	 * non-empty, and in plain-P2P mode the producer is the SUBGHZ interrupt
+	 * (receive_cb) while the consumer is the ATC+REC handler in the main loop.
+	 * int8_t, so each load and store is atomic on this core. */
+	volatile int8_t MessageQueue_front;
+	volatile int8_t MessageQueue_rear;
 };
 
 

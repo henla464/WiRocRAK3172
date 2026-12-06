@@ -94,13 +94,26 @@ uint8_t MessageQueue_enQueue(struct MessageQueue * queue, LoraMeessage_t * msg)
 			// Same message as last received
 		//	return SAMEMESSAGE;
 		//}
+		/* Fill the slot before publishing it.  The indices are what a
+		 * consumer reads to decide the queue is non-empty, so advancing them
+		 * first left a window in which it saw a slot that was still being
+		 * copied into -- a 38-byte struct assignment, and the queue is written
+		 * from the SUBGHZ interrupt in plain-P2P mode while ATC+REC dequeues
+		 * in the main loop.  The empty queue was the reachable case: front and
+		 * rear both moved off -1 before any of the message had been written.
+		 *
+		 * Publish rear first and front last: a consumer that sees the old
+		 * front == -1 simply reads the queue as empty and comes back, which
+		 * the IRQ pin raised below tells it to do. */
+		int8_t slot = (int8_t)((queue->MessageQueue_rear + 1) % MESSAGEQUEUE_SIZE);
+
+		queue->MessageQueue_items[slot] = *msg;
+		lastMessage = *msg;
+		queue->MessageQueue_rear = slot;
 		if (queue->MessageQueue_front == -1)
 		{
 			queue->MessageQueue_front = 0;
 		}
-		queue->MessageQueue_rear = (queue->MessageQueue_rear + 1) % MESSAGEQUEUE_SIZE;
-		queue->MessageQueue_items[queue->MessageQueue_rear] = *msg;
-		lastMessage = *msg;
 		MessageQueue_updateIrq(queue);
 		return ENQUEUESUCCESS;
 	}
