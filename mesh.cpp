@@ -106,6 +106,7 @@ typedef struct {
     uint8_t len;
     uint8_t buf[MESH_MAX_FRAME];
     bool ack;                           /* a mesh ACK: no jitter */
+    bool cancelled;                     /* became redundant before it went out */
 } mesh_frame_t;
 
 static mesh_frame_t s_txq[MESH_TX_QUEUE_SIZE];
@@ -587,10 +588,39 @@ static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len)
     return true;
 }
 
+/* Mark a still-queued DATA_UPLINK for (src, seq) as cancelled, so the drain
+ * drops it instead of putting it on air.  Used when the root is already known
+ * to hold that frame, which makes our forward pure airtime -- see
+ * mesh_rx_data_downlink().  Only the queue is touched; the caller owns the
+ * pending slot. */
+static void mesh_tx_cancel_uplink(uint8_t src, uint8_t seq)
+{
+    for (uint8_t i = 0, idx = s_txq_head; i < s_txq_count; i++) {
+        mesh_header_t h;
+
+        if (s_txq[idx].len >= MESH_HEADER_SIZE) {
+            mesh_wire_decode(s_txq[idx].buf, &h);
+            if (h.type == MESH_TYPE_DATA_UPLINK && h.src == src && h.seq == seq) {
+                s_txq[idx].cancelled = true;
+            }
+        }
+        idx = (uint8_t)((idx + 1) % MESH_TX_QUEUE_SIZE);
+    }
+}
+
 static void mesh_tx_drain(void)
 {
     uint32_t now;
 
+    /* A frame that became redundant while it waited is dropped rather than
+     * transmitted -- see mesh_tx_cancel_uplink().  No backoff and no radio
+     * access, so the next frame gets its turn on this same tick.  This loop's
+     * own count test also covers the empty queue, so there is no separate
+     * early return before it. */
+    while (s_txq_count > 0 && s_txq[s_txq_head].cancelled) {
+        s_txq_head = (uint8_t)((s_txq_head + 1) % MESH_TX_QUEUE_SIZE);
+        s_txq_count--;
+    }
     if (s_txq_count == 0) {
         return;
     }
@@ -1352,6 +1382,7 @@ static bool mesh_tx_enqueue(const uint8_t *frame, uint8_t len, bool ack)
     }
     s_txq[s_txq_tail].len = len;
     s_txq[s_txq_tail].ack = ack;
+    s_txq[s_txq_tail].cancelled = false;
     memcpy(s_txq[s_txq_tail].buf, frame, len);
     s_txq_tail = (uint8_t)((s_txq_tail + 1) % MESH_TX_QUEUE_SIZE);
     s_txq_count++;
@@ -2325,17 +2356,29 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
         return;                         /* never forward / ack: an observer is silent */
     }
     if (mesh_is_root()) {
-        /* last_hop is whichever of our own direct children actually handed
-         * us this frame -- always trustworthy, regardless of how many hops
-         * h->src (the frame's logical origin) is really from us.  Learn it
-         * immediately from ordinary data traffic, rather than relying
-         * solely on that branch's own ADDR_ALIVE aggregate (periodic, or
-         * prompted only on that branch gaining a new child). */
-        mesh_cover_claim(h->src, h->last_hop);
+        /* An uplink we were not the dst of is one we overheard on its way to
+         * somebody else's parent -- the shared medium, not a hop of ours.  We
+         * still deliver and ack it (it reached the root, a hop early, which is
+         * worth having), but it must not feed the tree:
+         *
+         * last_hop is "whichever of our own direct children handed us this
+         * frame" only when the frame was addressed to us.  On an overheard
+         * copy it is the origin itself, so cover-claiming would record a node
+         * that routes through a relay as our own direct child -- and stamp the
+         * MESH_DIRECT_CLAIM_HOLD_MS protection, which then makes the real
+         * relay's ADDR_ALIVE aggregate lose to it for 15 s and misroutes every
+         * downlink to that node. */
+        bool addressed = (h->dst == mesh_get_address());
+
+        if (addressed) {
+            mesh_cover_claim(h->src, h->last_hop);
+        }
         /* Module-sent application ACK, mirroring the plain-P2P auto-ACK: the
          * same 0x85 + hash x3 frame, so the host skips its own AckData when
-         * bit 0x80 is set on the delivered message.  mesh_send_downlink only
-         * enqueues, so this is safe in the RX interrupt. */
+         * bit 0x80 is set on the delivered message.  This goes out
+         * immediately -- mesh_send_downlink() calls mesh_tx_radio_send()
+         * directly rather than queueing -- which is what the relay uses as its
+         * cue to drop its own now-redundant forward (mesh_rx_data_downlink). */
         uint8_t ackHash[2];
         uint8_t status = 0;
         if (service_lora_p2p_get_sendack() &&
@@ -2347,6 +2390,18 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
             }
         }
         mesh_deliver_to_host(payload, plen, h->src, status);
+        if (!addressed) {
+            /* Record the key the relay's own forward will carry, so that copy
+             * is dropped as a duplicate before it reaches this handler again.
+             * Without it the two copies differ in dst -- which is part of the
+             * dedup key -- and the punch is delivered to the host twice, acked
+             * twice, and given a LINK_ACK it never needed.  The relay normally
+             * cancels that forward, so this only has to cover the case where
+             * our ACK did not reach it. */
+            (void)mesh_dedup_check(MESH_TYPE_DATA_UPLINK, h->src,
+                                   mesh_get_address(), h->seq);
+            return;                     /* the acked origin's own hop, not ours */
+        }
         /* A relay node clears its pending on the next hop's forward (implicit
          * ACK); the root has no next hop to overhear, so it answers with an
          * explicit LINK_ACK.  The exception is a direct child of the root: its
@@ -2486,6 +2541,41 @@ bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len)
  * parent's with an explicit LINK_ACK.  That recovers a lost hop with one
  * retransmission instead of the origin's whole uplink-and-downlink round trip,
  * which is what the application-layer ACK would otherwise take. */
+/* True when `payload` is the application ACK for the very punch sitting in
+ * MESH_PEND_UP -- not merely an ACK to the same node.
+ *
+ * The distinction is load-bearing.  There is one MESH_PEND_UP slot, so a node
+ * that sends punch A and then punch B before A is acked has the slot holding B.
+ * Matching on the origin alone would let A's ACK retire B, and B would be
+ * dropped with nothing left to retry it.  The hash makes it exact.
+ *
+ * The ACK frame is 0x85 followed by the 2-byte punch hash repeated three times;
+ * it is built in send_ack() (custom_at.cpp, plain P2P, where a drf1268ds compat
+ * channel byte may precede it) and in mesh_rx_data_uplink()'s root branch
+ * below.  Keep the three in step.  wiroc_ack_requested() recomputes the hash the
+ * ACK must echo from the punch itself, and returns false for a payload that is
+ * not an ACK-requesting punch -- in which case the root would not have acked it
+ * either, so refusing to match is correct. */
+static bool mesh_ack_matches_pending_up(const uint8_t *payload, uint8_t plen)
+{
+    const mesh_pending_t *p = &s_pending[MESH_PEND_UP];
+    uint8_t want[2];
+
+    if (plen != 7 || payload[0] != 0x85 ||
+        payload[1] != payload[3] || payload[3] != payload[5] ||
+        payload[2] != payload[4] || payload[4] != payload[6]) {
+        return false;                   /* not the ACK frame shape */
+    }
+    if (!p->active || p->len <= MESH_HEADER_SIZE) {
+        return false;
+    }
+    if (!wiroc_ack_requested(p->frame + MESH_HEADER_SIZE,
+                             (uint16_t)(p->len - MESH_HEADER_SIZE), 0, want)) {
+        return false;                   /* what we hold does not ask for an ACK */
+    }
+    return want[0] == payload[1] && want[1] == payload[2];
+}
+
 static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
 {
     uint8_t frame[MESH_MAX_FRAME];
@@ -2503,6 +2593,16 @@ static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload
     }
     if (h->dst == mesh_get_address()) {
         s_rx_downlink++;
+        /* The end-to-end ACK for the punch we are still holding proves that
+         * uplink arrived, so stop retrying its hop -- the same reasoning that
+         * lets a direct child of the root arm no pending at all.  This is the
+         * only thing that retires our pending once a relay's forward has been
+         * cancelled (there is then no forward left for us to overhear), and it
+         * is additional to the implicit ACK in mesh_handle_rx(), never a
+         * replacement for it. */
+        if (mesh_ack_matches_pending_up(payload, plen)) {
+            s_pending[MESH_PEND_UP].active = false;
+        }
         mesh_deliver_to_host(payload, plen, h->src, 0);
         /* The path ends here, so there is no next hop whose forward our parent
          * could overhear; we ack the final hop ourselves, the mirror of the
@@ -2516,6 +2616,20 @@ static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload
     }
     if (mesh_is_root()) {
         return;                         /* the root originates downlinks */
+    }
+    /* The root is acking a node we are still holding an uplink for, and the
+     * hash says it is that exact punch: it is already home, so our forward
+     * would be pure airtime -- and airtime that collides, because the root
+     * sends this ACK within a millisecond of overhearing the uplink while our
+     * forward is still waiting out MESH_TX_FAST_MS plus jitter.  Drop the
+     * queued frame and retire the pending; the ACK we are about to relay is
+     * what tells the origin its punch arrived. */
+    if (h->src == MESH_ROOT_ADDR && s_pending[MESH_PEND_UP].active &&
+        s_pending[MESH_PEND_UP].src == h->dst &&
+        mesh_ack_matches_pending_up(payload, plen)) {
+        mesh_tx_cancel_uplink(s_pending[MESH_PEND_UP].src,
+                              s_pending[MESH_PEND_UP].seq);
+        s_pending[MESH_PEND_UP].active = false;
     }
     if (mesh_child_for(h->dst) != MESH_ADDR_NONE &&
         mesh_relay_frame(h, payload, plen, frame, &flen)) {

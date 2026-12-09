@@ -473,6 +473,30 @@ An uplink from a **direct child** (the only one that arrives at the full TTL) is
 acknowledged by the application-layer ACK rather than a `LINK_ACK`, so a direct child
 neither receives nor expects the link-layer ACK (see *MAC / link reliability*).
 
+**Opportunistic reception, and suppressing the forward it makes redundant.** On a
+shared medium the root often hears an uplink that was addressed to somebody
+else's parent -- a node one hop away whose route happens to run through a relay.
+The root **does** deliver and ack such a copy: it arrived, a hop early, which is
+worth having. But it must not be mistaken for a hop of its own, and the relay's
+forward of the same frame is then pure airtime:
+
+* The root cover-claims `last_hop` only for an uplink actually addressed to it.
+  On an overheard copy `last_hop` is the origin itself, so claiming it would
+  record a relayed node as a direct child and stamp the
+  `MESH_DIRECT_CLAIM_HOLD_MS` protection, making the real relay's `ADDR_ALIVE`
+  aggregate lose to it and misrouting every downlink to that node.
+* Having delivered an overheard copy the root records the dedup key the relay's
+  forward will carry, so that copy is dropped as a duplicate. The two differ
+  only in `dst`, which is part of the key, so without this the punch reaches the
+  host twice, is acked twice, and collects a `LINK_ACK` it never needed.
+* The relay drops its own queued forward when it sees the root's application ACK
+  for the exact punch it is holding -- matched on the ACK's hash, not merely on
+  the origin (see *MAC / link reliability*). The root's ACK goes out within a
+  millisecond of overhearing the uplink, while the forward is still waiting out
+  `MESH_TX_FAST_MS` plus jitter, so the forward would otherwise contend with an
+  ACK already occupying the channel for the length of a whole frame -- the relay
+  defers, doubles its backoff, and can miss the origin's ACK timeout entirely.
+
 ### Downlink
 
 The root node sends `DATA_DOWNLINK{ src=root, dst=target, ttl }`; the node whose
@@ -651,6 +675,22 @@ for relying on the app ACK.
 The timeout is **derived from the datarate**: it is
 `~2x` the airtime of the frame being sent plus one timer tick, floored at 500 ms
 (reported as `ackms` by `ATC+MESHSTATE?`).
+
+**The application ACK retires the hop ACK.** A `DATA_DOWNLINK` addressed to this
+node that carries the application ACK for the punch currently in its uplink
+pending slot clears that pending: the end-to-end ACK proves the uplink arrived,
+so retrying the hop is pointless. This is the same reasoning that lets a direct
+child of the root arm no pending at all, and it is what retires the pending once
+a relay's forward has been suppressed -- there is then no forward left to
+overhear. It is **additional** to the implicit ACK: when the relay does forward,
+the origin still clears its pending by overhearing that forward exactly as
+before.
+
+Both that rule and the relay's forward suppression match on the **ACK's hash**,
+recomputed from the punch in the pending slot, not on the origin address alone.
+There is one uplink pending slot, so a node that sends punch A and then punch B
+before A is acked has the slot holding B; matching on the origin would let A's
+ACK retire B, and B would be dropped with nothing left to retry it.
 
 Per-hop ACKs are *not* a liveness mechanism (a quiet node is indistinguishable from
 a dead one); liveness is beacon-driven, and the end-to-end WiRoc ACK is
