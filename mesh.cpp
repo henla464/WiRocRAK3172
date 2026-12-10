@@ -1912,7 +1912,11 @@ bool mesh_topo_row(uint8_t index, mesh_topo_row_t *out)
             out->age_ms = (s_topo_age_ms[a] != 0) ? (now - s_topo_age_ms[a])
                                                    : UINT32_MAX;
             out->parent = s_topo_parent[a];
-            for (uint8_t b = MESH_FIRST_NONROOT_ADDR;
+            /* From MESH_ROOT_ADDR, matching mesh_apply_topology() and the
+             * own-row branch above -- both of which count the root as a
+             * neighbour.  Worst case is 8 reported links plus the parent, so
+             * the MESH_TOPO_MAX_NEIGH + 1 row arrays still fit. */
+            for (uint8_t b = MESH_ROOT_ADDR;
                  b <= MESH_ADDR_MAX && out->count <= MESH_TOPO_MAX_NEIGH; b++) {
                 if (!(s_topo_link[a] & (uint16_t)(1u << b))) {
                     continue;
@@ -3039,15 +3043,27 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     for (uint8_t i = 0; i < n; i++) {
         uint8_t a = (uint8_t)(payload[1 + i * 2] & MESH_ADDR_MASK);
         uint8_t c = payload[2 + i * 2];
-        if (a < MESH_FIRST_NONROOT_ADDR || a > MESH_ADDR_MAX || a == src) {
+
+        /* Bounded by MESH_ROOT_ADDR, not MESH_FIRST_NONROOT_ADDR: that one is
+         * the lowest *allocatable* address, which is the right bound for the
+         * allocator but not for a neighbour.  The root is a neighbour like any
+         * other -- and for most nodes it is the parent -- so excluding it threw
+         * away the reported cost to the parent on every depth-1 node. */
+        if (a < MESH_ROOT_ADDR || a > MESH_ADDR_MAX || a == src) {
             continue;
         }
         s_topo_link[src]   |= (uint16_t)(1u << a);
         s_topo_cost[src][a] = c;
     }
     /* A parent is by definition a neighbour: make sure the tree edge shows up
-     * even if the neighbour list was truncated. */
-    if (s_topo_parent[src] >= MESH_FIRST_NONROOT_ADDR &&
+     * even if the neighbour list was truncated.  Same bound as above, so a
+     * root parent is re-added too.  No cost is invented here: if the parent was
+     * in the reported list the loop already recorded the real one, and if it
+     * was not we do not have it, so s_topo_cost stays MESH_TOPO_NO_LINK and the
+     * row reports 255 -- unambiguous against MESH_LINK_COST_WORST (9).  That
+     * cannot currently arise: MESH_TOPO_MAX_NEIGH equals MESH_NEIGHBOR_MAX, so
+     * the sender's list never exceeds what `n` above accepts. */
+    if (s_topo_parent[src] >= MESH_ROOT_ADDR &&
         s_topo_parent[src] <= MESH_ADDR_MAX) {
         s_topo_link[src] |= (uint16_t)(1u << s_topo_parent[src]);
     }
