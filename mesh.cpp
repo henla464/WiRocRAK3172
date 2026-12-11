@@ -2002,6 +2002,7 @@ static void mesh_check_parent_staleness(uint32_t now)
                 parent_evicted = true;
             }
             memset(n, 0, sizeof(*n));
+            s_topo_due = true;          /* membership change, as on gaining one */
             continue;
         }
         /* Silence itself is bad news, not neutral: a link_cost last updated
@@ -2126,6 +2127,14 @@ static void mesh_rx_beacon(const mesh_header_t *h, const uint8_t *payload, uint8
     }
     if (n->addr == MESH_ADDR_NONE) {
         n->addr = h->src;
+        /* A link appearing is the most interesting thing the topology map can
+         * report, and it was previously invisible to the root until the
+         * MESH_TOPO_INTERVAL_MS backstop -- up to 5 minutes, which makes the
+         * map misleading rather than merely late.  Membership change only: a
+         * same-neighbour cost drift must not schedule anything, since every
+         * periodic report nudges cost with SNR (same reasoning as the
+         * cost-drift exclusion in mesh_apply_topology). */
+        s_topo_due = true;
     }
     mesh_note_link_quality(n, s_rx_snr, s_rx_rssi, now);
     /* Low 5 bits from the payload, 6th bit smuggled in the otherwise-unused
