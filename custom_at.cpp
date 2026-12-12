@@ -30,6 +30,7 @@ int activeroot_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int standbyroot_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param);
+int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshnodedeviceid_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int lbt_handler(SERIAL_PORT port, char *cmd, stParam *param);
 void send_cb(void);
@@ -132,6 +133,10 @@ bool init_mesh_at(void)
 	ok &= api.system.atMode.add((char *)"MESHTOPO",
 								(char *)"Get the topology map this node knows. Usage: ATC+MESHTOPO=?",
 								(char *)"MESHTOPO", meshtopo_handler,
+								RAK_ATCMD_PERM_READ);
+	ok &= api.system.atMode.add((char *)"MESHTOPODIAG",
+								(char *)"Read back the last topology frame that arrived malformed (length/count mismatch or out-of-range link cost); empty when none since the last read. Usage: ATC+MESHTOPODIAG=?",
+								(char *)"MESHTOPODIAG", meshtopodiag_handler,
 								RAK_ATCMD_PERM_READ);
 	ok &= api.system.atMode.add((char *)"MESHNODEDEVICEID",
 								(char *)"Set the 6-byte mesh node device id (12 hex chars). Usage: ATC+MESHNODEDEVICEID=<12 hex> / ATC+MESHNODEDEVICEID=?",
@@ -519,6 +524,34 @@ int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param)
 		}
 		atcmd_printf("\r\n");
 		MessageQueue_setTopoDirty(false); /* host has the latest map now */
+		return AT_NO_STATUS;
+	}
+	return AT_PARAM_ERROR;
+}
+
+/**
+ * @brief Read back the last topology frame that arrived malformed.
+ *
+ * Empty (just the command echo) when no bad frame has been captured since the
+ * last read; otherwise `src:plen:count:<raw payload hex>`.  The payload is the
+ * received bytes (parent | count | addr,cost,...), so the host can see whether
+ * the length was inflated or the bytes clobbered.
+ */
+int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
+{
+	if ((param->argc == 1 && !strcmp(param->argv[0], "?")) || param->argc == 0)
+	{
+		mesh_topo_diag_t d;
+		atcmd_printf("%s=", cmd);
+		if (mesh_topo_diag_take(&d))
+		{
+			atcmd_printf("%d:%d:%d:", d.src, d.plen, d.count);
+			for (uint8_t i = 0; i < d.payload_len; i++)
+			{
+				atcmd_printf("%02X", d.payload[i]);
+			}
+		}
+		atcmd_printf("\r\n");
 		return AT_NO_STATUS;
 	}
 	return AT_PARAM_ERROR;

@@ -47,7 +47,7 @@ typedef enum {
     MESH_TYPE_LINK_ACK,
     MESH_TYPE_ADDR_CLAIM,       /* rootward: { devid, parent }, bind addr<->devid */
     MESH_TYPE_ADDR_ALIVE,       /* single hop: { subtree_bitmap }, liveness      */
-    MESH_TYPE_TOPOLOGY,         /* rootward: { parent, {addr,cost}* }, map      */
+    MESH_TYPE_TOPOLOGY,         /* rootward: { parent, count, {addr,cost}* }   */
     MESH_TYPE_ROOT_QUERY,     /* broadcast: { devid }, "who is root?", see M8 */
     MESH_TYPE_ROOT_ANNOUNCE,  /* broadcast: { devid }, a root states its id  */
     MESH_TYPE_COUNT

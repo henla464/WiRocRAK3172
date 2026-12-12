@@ -2851,16 +2851,18 @@ static void mesh_reclaim_backoff(void)
 /* Node: topology report.  Rootward (to the root) it carries our current
  * parent and every neighbour we hear, with its link cost, so the root can
  * assemble the whole node/link graph.  The header `src` is our address, so the
- * payload is `parent(1) | {addr(1), cost(1)}*` (no count: the length implies
- * it).  Event-driven (attach, parent change) plus a slow backstop; sent only
- * once we hold a parent, so it is an O(hops) rootward unicast, never a flood.
- * Best-effort -- the backstop recovers a lost report. */
+ * payload is `parent(1) | count(1) | {addr(1), cost(1)}*`.  The count rides
+ * inside the (CRC'd) payload, not in the receive length, so a corrupted
+ * receive length cannot inflate it.  Event-driven (attach, parent change) plus
+ * a slow backstop; sent only once we hold a parent, so it is an O(hops)
+ * rootward unicast, never a flood.  Best-effort -- the backstop recovers a
+ * lost report. */
 static void mesh_send_topology(void)
 {
     uint8_t frame[MESH_MAX_FRAME];
-    uint8_t payload[1 + 2 * MESH_NEIGHBOR_MAX];
+    uint8_t payload[2 + 2 * MESH_NEIGHBOR_MAX];
     uint8_t flen;
-    uint8_t plen = 1;
+    uint8_t plen = 2;
     uint8_t seq;
 
     s_topo_next_ms = millis() + MESH_TOPO_INTERVAL_MS;
@@ -2872,12 +2874,14 @@ static void mesh_send_topology(void)
         return;                         /* no route yet: the claim flood covers us */
     }
     payload[0] = s_route.parent_addr;
+    payload[1] = 0;                      /* neighbour count, filled below */
     for (uint8_t i = 0; i < MESH_NEIGHBOR_MAX; i++) {
         if (s_neigh[i].addr == MESH_ADDR_NONE || s_neigh[i].addr == mesh_get_address()) {
             continue;
         }
         payload[plen++] = s_neigh[i].addr;
         payload[plen++] = s_neigh[i].link_cost;
+        payload[1]++;
     }
     seq = s_bcast_seq;
     s_bcast_seq = (uint8_t)((s_bcast_seq + 1) & 0x1F);
@@ -3042,6 +3046,51 @@ static void mesh_rx_addr_claim(const mesh_header_t *h, const uint8_t *payload, u
     mesh_forward_rootward(h, payload, plen);
 }
 
+/* --- topology diagnostic ------------------------------------------------ *
+ * Captures the last topology frame that did not parse cleanly, so the host
+ * can poll ATC+MESHTOPODIAG? and read the raw bytes that arrived.  Nothing is
+ * written to the serial from here -- the AT handler reads this back. */
+static mesh_topo_diag_t s_topo_diag;
+static bool             s_topo_diag_have;
+
+static void mesh_topo_diag_capture(uint8_t src, const uint8_t *payload,
+                                   uint8_t plen)
+{
+    uint8_t cnt = (plen >= 2) ? payload[1] : 0;
+    bool    bad = (plen < 2) || (cnt > MESH_TOPO_MAX_NEIGH) ||
+                  (plen != (uint8_t)(2 + 2 * cnt));
+
+    if (!bad) {
+        for (uint8_t i = 0; i < cnt; i++) {
+            uint8_t c = payload[3 + 2 * i];
+            if (c < 1 || c > MESH_LINK_COST_WORST) {
+                bad = true;
+                break;
+            }
+        }
+    }
+    if (!bad) {
+        return;
+    }
+    s_topo_diag.src         = src;
+    s_topo_diag.plen        = plen;
+    s_topo_diag.count       = cnt;
+    s_topo_diag.payload_len = (plen <= sizeof(s_topo_diag.payload))
+                                  ? plen : (uint8_t)sizeof(s_topo_diag.payload);
+    memcpy(s_topo_diag.payload, payload, s_topo_diag.payload_len);
+    s_topo_diag_have = true;
+}
+
+bool mesh_topo_diag_take(mesh_topo_diag_t *out)
+{
+    if (out == NULL || !s_topo_diag_have) {
+        return false;
+    }
+    *out = s_topo_diag;
+    s_topo_diag_have = false;
+    return true;
+}
+
 /* Absorb one node's topology report -- its parent plus the neighbours it hears
  * and their link costs.  A report replaces that node's whole row.  Called by
  * any node on the reporter's rootward path: the root node (which sees every
@@ -3051,7 +3100,8 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     uint8_t  n;
     uint16_t old_link;
 
-    if (src < MESH_FIRST_NONROOT_ADDR || src > MESH_ADDR_MAX || plen < 1) {
+    mesh_topo_diag_capture(src, payload, plen);
+    if (src < MESH_FIRST_NONROOT_ADDR || src > MESH_ADDR_MAX || plen < 2) {
         return;
     }
     mesh_topo_note_parent(src, payload[0]);
@@ -3059,32 +3109,32 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     s_topo_link[src] = 0;
     memset(s_topo_cost[src], MESH_TOPO_NO_LINK, sizeof(s_topo_cost[src]));
 
-    n = (uint8_t)((plen - 1) / 2);              /* entries implied by the length */
+    /* The neighbour count rides inside the (CRC'd) payload, not in the receive
+     * length: an over-reported receive length would otherwise inflate n and
+     * make this loop walk past the sender's real data.  plen is only a
+     * copy-out bound here -- it can shrink n, never grow it. */
+    n = payload[1];
     if (n > MESH_TOPO_MAX_NEIGH) {
         n = MESH_TOPO_MAX_NEIGH;
     }
+    if (n > (uint8_t)((plen - 2) / 2)) {
+        n = (uint8_t)((plen - 2) / 2);
+    }
     for (uint8_t i = 0; i < n; i++) {
-        uint8_t a = (uint8_t)(payload[1 + i * 2] & MESH_ADDR_MASK);
-        uint8_t c = payload[2 + i * 2];
+        uint8_t a = (uint8_t)(payload[2 + i * 2] & MESH_ADDR_MASK);
+        uint8_t c = payload[3 + i * 2];
 
         /* Bounded by MESH_ROOT_ADDR, not MESH_FIRST_NONROOT_ADDR: that one is
          * the lowest *allocatable* address, which is the right bound for the
          * allocator but not for a neighbour.  The root is a neighbour like any
          * other -- and for most nodes it is the parent -- so excluding it threw
          * away the reported cost to the parent on every depth-1 node. */
-        /* A byte that cannot be a cost means we have run off the end of the
-         * sender's real data.  This is the only handler in the file that
-         * derives a COUNT from plen -- every other one uses plen as a
-         * minimum-size check and reads a fixed number of bytes, so none of
-         * them can read past what the sender wrote.  That makes this loop the
-         * single place where an over-reported receive length turns into
-         * nonsense, which is what put costs like 215 and 126 into the host's
-         * map while punches, claims and ACKs stayed clean.
-         *
-         * break rather than continue: the garbage is trailing, so the first
-         * impossible pair marks the end of the real list.  Skipping would keep
-         * admitting the pairs after it, which is how a row ended up with four
-         * invented neighbours. */
+        /* A cost outside 1..MESH_LINK_COST_WORST cannot have been written by a
+         * well-behaved sender (mesh_route_link_cost() only ever returns 1..9),
+         * so it means these bytes are not the sender's -- a frame clobbered by
+         * the continuous-RX FIFO race.  break rather than continue: the
+         * corruption is trailing, so the first impossible cost marks the end of
+         * the trustworthy list; skipping would admit the pairs after it. */
         if (c < 1 || c > MESH_LINK_COST_WORST) {
             break;
         }

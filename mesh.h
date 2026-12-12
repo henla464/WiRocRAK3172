@@ -287,6 +287,24 @@ typedef struct {
 uint8_t mesh_topo_row_count(void);
 bool    mesh_topo_row(uint8_t index, mesh_topo_row_t *out);
 
+/* A topology frame that failed to parse cleanly, captured for
+ * ATC+MESHTOPODIAG?.  The received length (`plen`) disagrees with the
+ * in-payload neighbour count (`count`), or a link cost sits outside
+ * 1..MESH_LINK_COST_WORST -- neither of which a well-behaved sender can
+ * produce, so the length or bytes arrived corrupted.  `payload` holds the raw
+ * received bytes (`payload_len` of them). */
+typedef struct {
+    uint8_t src;
+    uint8_t plen;
+    uint8_t count;
+    uint8_t payload[2 + 2 * MESH_TOPO_MAX_NEIGH];
+    uint8_t payload_len;
+} mesh_topo_diag_t;
+
+/* Copy out the last captured bad topology frame and clear it.  Returns false
+ * when none has been captured since the previous take. */
+bool mesh_topo_diag_take(mesh_topo_diag_t *out);
+
 /* --- M7 standby root -------------------------------------------------- */
 /* A standby root is a "shadow root" placed within earshot of the active
  * root and of the root's direct children.  It transmits nothing -- every
