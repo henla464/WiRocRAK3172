@@ -1793,9 +1793,28 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
     /* Plain P2P has the same stale-buffer hazard the mesh branch guards above:
      * on RXTIMEOUT the callback fires with Buffer/BufferSize still holding the
      * last good frame, and enqueuing that hands the host a duplicate of a
-     * message it already has.  RXERROR does carry its own bytes now, and the
-     * host is told as much -- Status travels with the message untouched, so it
-     * can decide for itself whether to run its ECC over them. */
+     * message it already has.
+     *
+     * RXERROR carries its own bytes ONLY when BufferSize > 0.  The driver
+     * reports the same LORA_P2P_RXERROR from two different events -- the
+     * OnRxErrorWithData path, which hands up a fresh frame that failed the PHY
+     * CRC, and the plain OnRxError path, which hands up nothing.  The status
+     * alone cannot tell them apart, so a non-zero BufferSize is the only
+     * positive signal that the bytes belong to this event.  RUI 65a72abc
+     * zeroes Buffer/BufferSize on both no-data paths, which is what makes that
+     * test meaningful; on a core built before that commit a plain Rx error
+     * still presents the previous frame's bytes with a plausible length and
+     * cannot be distinguished here at all.
+     *
+     * Both paths already reject it without a further check -- this branch on
+     * BufferSize < 2 below, and the mesh branch inside mesh_rx_post() on
+     * len < MESH_HEADER_SIZE, which runs before it touches the pointer, so a
+     * NULL Buffer is safe.
+     *
+     * Status travels with the message untouched either way, so the host can
+     * decide for itself whether to run its ECC over the bytes -- but a
+     * non-zero BufferSize on an error still means a frame that failed the CRC,
+     * with the corruption anywhere in it, header included. */
     if (recv_data_pkg.Status != LORA_P2P_RXDONE &&
         recv_data_pkg.Status != LORA_P2P_RXERROR)
     {
