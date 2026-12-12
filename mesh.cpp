@@ -1921,6 +1921,20 @@ bool mesh_topo_row(uint8_t index, mesh_topo_row_t *out)
                 if (!(s_topo_link[a] & (uint16_t)(1u << b))) {
                     continue;
                 }
+                /* A link bit with no cost behind it is not reportable: 0xFF is
+                 * the "no cost recorded" sentinel, not a cost, and emitting it
+                 * puts a value outside the 1..MESH_LINK_COST_WORST range into
+                 * the host's map.  The parent re-add in mesh_apply_topology()
+                 * is the one path that can set a bit without a cost, so drop
+                 * the link rather than report a number that cannot be a cost.
+                 *
+                 * This also makes the firmware's output provable: every cost it
+                 * emits is now one that mesh_route_link_cost() can return, so
+                 * an out-of-range cost seen downstream is the host's, not
+                 * ours. */
+                if (s_topo_cost[a][b] == MESH_TOPO_NO_LINK) {
+                    continue;
+                }
                 out->neighbor[out->count] = b;
                 out->cost[out->count]     = s_topo_cost[a][b];
                 out->count++;
