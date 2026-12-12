@@ -3072,6 +3072,22 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
          * allocator but not for a neighbour.  The root is a neighbour like any
          * other -- and for most nodes it is the parent -- so excluding it threw
          * away the reported cost to the parent on every depth-1 node. */
+        /* A byte that cannot be a cost means we have run off the end of the
+         * sender's real data.  This is the only handler in the file that
+         * derives a COUNT from plen -- every other one uses plen as a
+         * minimum-size check and reads a fixed number of bytes, so none of
+         * them can read past what the sender wrote.  That makes this loop the
+         * single place where an over-reported receive length turns into
+         * nonsense, which is what put costs like 215 and 126 into the host's
+         * map while punches, claims and ACKs stayed clean.
+         *
+         * break rather than continue: the garbage is trailing, so the first
+         * impossible pair marks the end of the real list.  Skipping would keep
+         * admitting the pairs after it, which is how a row ended up with four
+         * invented neighbours. */
+        if (c < 1 || c > MESH_LINK_COST_WORST) {
+            break;
+        }
         if (a < MESH_ROOT_ADDR || a > MESH_ADDR_MAX || a == src) {
             continue;
         }
