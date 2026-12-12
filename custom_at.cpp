@@ -1780,6 +1780,14 @@ bool wiroc_ack_requested(const uint8_t *buf, uint16_t len, uint16_t off, uint8_t
         air = k_air_punch_double;               n = sizeof(k_air_punch_double);               break;
     case MSG_TYPE_PUNCH_DOUBLE_SUBSECOND:
         air = k_air_punch_double_subsecond;     n = sizeof(k_air_punch_double_subsecond);     break;
+    case MSG_TYPE_STATUS:
+        /* 16 bytes: header(1) + payload(11) + RS(4), in logical (not air)
+         * order with no trailing hash bytes to verify against -- the ACK hash
+         * is SHAKE128 over payload+RS, i.e. logical bytes 1..15. */
+        if (len != (uint16_t)(16 + off))
+            return false;
+        shake128_2byte(hash, buf + off + 1, 15);
+        return true;
     default:
         return false;
     }
