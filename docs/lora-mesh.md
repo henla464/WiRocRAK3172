@@ -42,6 +42,8 @@ exactly as before (legacy P2P), so existing deployments are unaffected.
 | `ATC+LBT=<dBm\|0>[:<delta_min>]` | Listen-before-talk RSSI threshold (persisted). The channel is busy when the sampled RSSI reads above this (negative) value; `0` selects the adaptive threshold, which starts from the noise floor measured at boot and then steps inside `[noise + delta_min, -70 dBm]`. `delta_min` (1..40 dB, default 3, persisted) is how close it may come to the floor. `ATC+LBT?` returns `<threshold>:<instantaneous RSSI>:<noise floor>:<delta_min>`. |
 | `ATC+MESHSTATE=?` | Diagnostics (see below). |
 | `ATC+MESHTOPO=?` | Dump the topology map this node knows, one line with rows separated by `|` (see below). |
+| `ATC+MESHTOPODIAG=?` | **(temporary)** Read back the last topology frame that arrived malformed -- a length/count mismatch or an out-of-range link cost -- as `<src>:<plen>:<count>:<raw payload hex>`; empty when none since the last read. |
+| `ATC+MESHACKDIAG=?` | **(temporary)** Read back why the last data-uplink auto-ACK was or was not sent, as `<src>:<reason>` (`0` = ack sent, `1` = `wiroc_ack_requested()` false, `2` = `dst < 2`, `3` = LBT busy, `4` = `psend` refused); empty when none since the last read. |
 | `ATC+P2PM=<runcfg>:...,[:<mesh>:<root>:<standby>:<deviceid>]` | Mesh-aware P2P config: mesh flags and node device id as trailing params. |
 | `ATC+P2P=<...>` | Original legacy P2P config, kept for old hosts (see below). |
 
@@ -264,12 +266,12 @@ field: the 4 bits that would carry one hold `last_hop` instead, which is what
 lets a relay learn its true one-hop neighbour no matter how many hops `src` is
 actually from it (the liveness and cover bookkeeping, and the link-quality
 sample, are all keyed on `last_hop`, never on `src`). There is no "ack requested" flag:
-whoever the frame **terminates** at answers it with an explicit `LINK_ACK` when it
-has no next hop whose forward it could overhear the way a relay node does -- the
-root node for an uplink, the target for a downlink. When the root is the other
-end of that hop (a **direct child**, the one case that crossed no relay), no
-`LINK_ACK` is spent: the single hop is confirmed by the application-layer ACK
-instead.
+the **target** of a `DATA_DOWNLINK` answers it with an explicit `LINK_ACK` when it
+has no next hop whose forward it could overhear the way a relay node does. An uplink
+is not `LINK_ACK`ed at all: the root retires the last relay's pending by sending the
+application-layer ACK instead. When the root is the other end of that hop (a
+**direct child**, the one case that crossed no relay), no `LINK_ACK` is spent either
+way: the single hop is confirmed by the application-layer ACK.
 
 The WiRoc payload follows verbatim and is stripped of the header before delivery to
 the host. Control beacons carry a **1-byte** control payload after the header:
@@ -342,7 +344,7 @@ header is **not** repeated in the payload (header-field reuse).
 | 3 | `ADDR_TABLE` | 5 | flooded (relayed by relay nodes only) | `occupied_bitmap[2]` (16-bit; the root-node bit is always set) | The root node floods its occupied-address bitmap whenever the table **changes** (debounced) and as a slow periodic backstop, so nodes can reconcile. A node that sees its own bit clear for `MESH_TABLE_MISS_LIMIT` intervals relinquishes its address and re-joins. A leaf node does not relay it (see "Flood relay"). |
 | 4 | `DATA_UPLINK` | 3 + N | unicast hop-by-hop (`src` = origin, `dst` = parent) | WiRoc payload (N bytes) | A WiRoc payload travelling toward the root node. Each relay node dedups `(type,src,dst,seq)`, decrements the TTL and forwards to its parent. |
 | 5 | `DATA_DOWNLINK` | 3 + N | steered hop-by-hop down the tree (`dst` = target) | WiRoc payload (N bytes) | A WiRoc payload from the root node to one specific node. The target delivers it to its host; any other node re-broadcasts it one hop further **only when one of its children's subtree bitmaps covers the target**, so the frame follows the single branch that leads to the target (`depth(target)` transmissions) instead of flooding the tree. Each hop of that path is retried on its own (`MESH_LINK_RETRIES` times): a relay node clears its pending by overhearing the next hop carry the frame on, and the target -- which has no next hop -- answers with a `LINK_ACK` of its own (see *MAC / link reliability*). |
-| 6 | `LINK_ACK` | 4 | single hop, never relayed (`dst` = the acked origin, used as the match key) | `acked_seq[1]`; **acked origin in header `dst`** | Explicit per-hop ACK, emitted by whichever node the frame **terminates** at, since that node has no next hop whose forward it could overhear: the root node for a `DATA_UPLINK`, the target for a `DATA_DOWNLINK`. It names the origin of the frame it acks in the header `dst` -- which is what the origin's pending is keyed to, so one matcher serves both directions even though the named origin may be many hops away and never receives the frame itself. It is skipped for a frame that crossed no relay (**a direct child of the root node**, the only frame that arrives at the full TTL): that single hop is confirmed by the application-layer ACK instead. Relay nodes use the implicit ACK. |
+| 6 | `LINK_ACK` | 4 | single hop, never relayed (`dst` = the acked origin, used as the match key) | `acked_seq[1]`; **acked origin in header `dst`** | Explicit per-hop ACK, emitted only by the **target** of a `DATA_DOWNLINK`, since that node has no next hop whose forward it could overhear. (The root no longer LINK_ACKs an uplink it terminates: the relay's uplink pending is instead retired by the application-layer ACK.) It names the origin of the frame it acks in the header `dst` -- which is what the origin's pending is keyed to. It is skipped for a frame that crossed no relay (**a direct child of the root node**, the only frame that arrives at the full TTL): that single hop is confirmed by the application-layer ACK instead. Relay nodes use the implicit ACK. |
 | 7 | `ADDR_CLAIM` | 10 | rootward unicast (flood fallback) | `devid[6]\|parent[1]`; **own address already in header `src`** | A node (re)announces its flash-stored address and binds it to its node device id, so a restarted root node can rebuild its RAM-only table; the trailing byte reports its **current parent** (`0`=none), so a claim doubles as a parent report for the topology map. **Event-driven** -- sent on a new boot epoch, on boot, on re-attach, on a parent change, and when the depth >= 2 liveness watchdog sees our parent stop covering us -- and re-sent every `MESH_ALIVE_INTERVAL_MS` as a backstop while it has a parent. Rootward hop-by-hop toward the parent; a node with no route yet -- or a relay node that has lost its own parent -- floods it instead, and repeats that flood from `MESH_JOIN_INTERVAL_MAX_MS`, doubling up to `MESH_RECLAIM_MAX_MS`, until a parent is back. |
 | 8 | `ADDR_ALIVE` | 5 | single hop to the parent (absorbed, never forwarded) | `subtree_bitmap[2]` (16-bit; bit `a` = "address `a` is alive in my subtree") | Periodic liveness **aggregate**, so the root node does not evict a deep idle node (whose beacon is link-local and never reaches it). Each node sets its own bit and ORs in the bitmap reported by each of its children, so **one frame covers a whole subtree**; the parent absorbs it and does not forward it, so the union of the root node's direct children's bitmaps covers every non-root node each round. **Only a relay node sends one** (a leaf is covered by its parent from its beacon); the root node refreshes last-heard for **every** set bit. Sent while the node holds a parent. |
 | 9 | `TOPOLOGY` | 5 + 2K | rootward unicast (`dst` = parent) | `parent[1]\|count[1]\|{addr[1]\|cost[1]}*` (K neighbours) | The reporting node's view of the graph: its current parent and the neighbours it hears, each with its link cost. **Event-driven** -- attach, re-parent, and any change to the *membership* of the neighbour set (a link appearing or a neighbour being evicted, but **not** a same-neighbour cost drift, which every periodic report nudges with SNR) -- plus a slow backstop; **best-effort** (the backstop recovers a loss). Every node on its rootward path absorbs it, so the root node sees the whole network and a relay node sees its own subtree; a relay node also forwards it one hop rootward. Read the local view with `ATC+MESHTOPO?`. |
@@ -469,9 +471,10 @@ eviction cliff.
 The origin builds `DATA_UPLINK{ src, dst=parent, ttl, payload }` and unicasts it
 to its parent; each relay node dedups `(type,src,dst,seq)` and forwards to its own parent
 (TTL - 1). The root node queues the payload to its host with `srcaddr` = the origin.
-An uplink from a **direct child** (the only one that arrives at the full TTL) is
-acknowledged by the application-layer ACK rather than a `LINK_ACK`, so a direct child
-neither receives nor expects the link-layer ACK (see *MAC / link reliability*).
+An uplink is acknowledged by the application-layer ACK (the root sends no `LINK_ACK`
+for it; the last relay's pending is retired by overhearing that ACK), so a node
+neither receives nor expects a link-layer ACK for its uplink (see *MAC / link
+reliability*).
 
 **Opportunistic reception, and suppressing the forward it makes redundant.** On a
 shared medium the root often hears an uplink that was addressed to somebody
@@ -488,7 +491,7 @@ forward of the same frame is then pure airtime:
 * Having delivered an overheard copy the root records the dedup key the relay's
   forward will carry, so that copy is dropped as a duplicate. The two differ
   only in `dst`, which is part of the key, so without this the punch reaches the
-  host twice, is acked twice, and collects a `LINK_ACK` it never needed.
+  host twice and is acked twice.
 * The relay drops its own queued forward when it sees the root's application ACK
   for the exact punch it is holding -- matched on the ACK's hash, not merely on
   the origin (see *MAC / link reliability*). The root's ACK goes out within a
@@ -542,10 +545,11 @@ constant to configure and no host involvement.
   3 dB by default, settable at runtime with `ATC+LBT=<dBm|0>:<dB>` and persisted
   (1..40 dB). If the site is louder than -70 dBm the noise-relative lower bound
   wins and the threshold sits at `noise + delta_min`.
-* **Before every transmission** -- a queued mesh frame, the punch auto-ACK, or a
-  legacy P2P `ATC+SEND` -- three back-to-back `SUBGRF_GetRssiInst()` reads are
+* **Before every transmission** -- a queued mesh frame or a legacy P2P
+  `ATC+SEND` -- three back-to-back `SUBGRF_GetRssiInst()` reads are
   averaged and the channel counts as busy when that average is *above* the
-  threshold.
+  threshold. The module's two reply frames -- the punch/status auto-ACK and the
+  downlink `LINK_ACK` -- are **not** gated by this check (see below).
 * **Slow adaptation**, one step of 1 dB after each window of 32 LBT decisions
   (`LBT_ADAPT_WINDOW`, `LBT_ADAPT_STEP_DB`):
   * deferred in ≥ 50 % of the window and retried in < 25 % -> **raise** (too many
@@ -576,8 +580,8 @@ A device that ran the earlier firmware and still has the bandwidth-derived
 `ATC+P2P`/`ATC+P2PM` (or a typed `ATC+LBT=0`).
 
 A busy channel is treated exactly like a refused send (below): a queued frame
-is retried after the backoff, a host send or the auto-ACK reports
-busy/unanswered and the sender retries.
+is retried after the backoff, a host send reports busy/unanswered and the sender
+retries.
 
 A send can also be refused outright: the radio is busy with a transmission, or
 a frame is mid-reception.
@@ -587,10 +591,10 @@ plus the implicit link ACK / MAC retries. How a refused send is handled depends
 on who wants the transmission:
 
 * **Module-generated traffic** (beacons, joins, claims, table floods, relay forwards,
-  link ACKs and link retransmits) is queued and drained by the mesh TX queue. A
-  **point-to-point** frame (data, link-ack, claim, topology) is drained by a **fast
+  and link retransmits) is queued and drained by the mesh TX queue. A
+  **point-to-point** frame (data, claim, topology) is drained by a **fast
   one-shot timer** -- `MESH_TX_FAST_MS` (10 ms) + up to `MESH_TX_FAST_JITTER_MS`
-  (30 ms) after it is queued, link ACKs skipping the jitter -- so a hop forwards
+  (30 ms) after it is queued -- so a hop forwards
   almost immediately instead of
   waiting for the housekeeping tick; a **broadcast/flood** frame (dst = NONE) waits
   for the next `MESH_TIMER_PERIOD_MS` (200 ms) tick, whose distinct per-node phase
@@ -610,15 +614,17 @@ on who wants the transmission:
   armed in the pending slot, so a lost *hop* is retried by the mesh MAC (below)
   independently of the host.
 
-The legacy P2P `ATC+SEND` and the built-in punch auto-ACK run without CAD too
-(see above); `ATC+P2P` / `ATC+P2PM` persist `AT+CAD=0` on every config. Both take
-the same RSSI check: `ATC+SEND` answers `AT_BUSY_ERROR` and the auto-ACK is
-skipped (the punch sender retries), so neither ever transmits into a channel the
-limit calls busy.
+The legacy P2P `ATC+SEND` runs without CAD too (see above); `ATC+P2P` /
+`ATC+P2PM` persist `AT+CAD=0` on every config. It still takes the RSSI check:
+`ATC+SEND` answers `AT_BUSY_ERROR`, so a host send never transmits into a channel
+the limit calls busy.
 
-A **link ACK** goes through the check as well. Being queued it is retried rather
-than lost, but a retry costs the sender's pending slot -- keep the limit clear of
-the level your own frames arrive at on a quiet channel.
+The punch/status **auto-ACK** and the downlink **`LINK_ACK`** deliberately skip
+the RSSI check. Both answer a frame the node just received, so the channel's
+residual RSSI is that very frame -- a busy read would suppress the reply for the
+hop it is confirming. They are still refused if the radio is busy mid-receive or
+transmitting, in which case they are dropped (the app-layer ACK and the sender's
+own retries cover the loss).
 
 ## Receive path
 
@@ -644,7 +650,7 @@ tens of milliseconds and the drain runs within one.
 
 Two things follow from this that are worth knowing. The cost is ~1 ms of extra
 receive latency, which is nothing against a 500 ms link-ACK floor. And the root
-node's application ACK -- which runs listen-before-talk and `psend()` -- now goes
+node's application ACK -- which runs `psend()` with no LBT gate -- now goes
 out from the main loop rather than from inside the receive interrupt, as the
 plain-P2P punch auto-ACK already did.
 
@@ -660,17 +666,17 @@ gives up and leaves the rest to the application-layer ACK.
 A node the frame **terminates** at has no next hop to overhear and so answers explicitly:
 it emits a `LINK_ACK` (acked origin in the header `dst`, acked seq in the payload) naming
 the origin of the frame it acks, which is what a relay node's pending is keyed to. That is
-the **root node** for a `DATA_UPLINK`, and the **target** for a `DATA_DOWNLINK`; the same
-matcher serves both, and because the two origins are different addresses an uplink's ACK
-can never clear a downlink's pending or the reverse.
+the **target** for a `DATA_DOWNLINK`. An uplink is not `LINK_ACK`ed at all: the root
+retires the last relay's uplink pending by sending the application-layer ACK, which that
+relay overhears and hash-matches against its pending (`mesh_ack_matches_pending_up`).
 
-The exception in both directions is a frame that crossed **no relay at all** -- a
+The exception is a frame that crossed **no relay at all** -- a
 **direct child of the root node**, the only frame that arrives at the full TTL. That path
 is a single hop, so there is no chain to shortcut: retrying it end to end costs exactly
 what a per-hop retry would, and the mesh MAC does **not** retransmit it in either
 direction. Its single hop is confirmed by the **application-layer ACK**, at a latency the
-single hop makes negligible. This trades one `LINK_ACK` frame per direct-child exchange
-for relying on the app ACK.
+single hop makes negligible. This trades the per-hop `LINK_ACK` frames for relying on the
+app ACK.
 
 The timeout is **derived from the datarate**: it is
 `~2x` the airtime of the frame being sent plus one timer tick, floored at 500 ms
@@ -879,8 +885,9 @@ range".
 **Liveness probe.** The standby judges the root alive on the **application-layer
 ACK only** -- the downlink the root's host sends back to an uplink's origin
 (`DATA_DOWNLINK` with `src` = root and `dst` = the uplink's source). A `LINK_ACK`
-does **not** count, because a direct child of the root is never sent one (its
-single hop is confirmed by the app ACK instead). Requiring the app ACK also means a
+does **not** count: the root sends no uplink `LINK_ACK` at all, so the standby
+never sees one (a direct child's single hop is confirmed by the app ACK instead).
+Requiring the app ACK also means a
 root whose radio still beacons but whose **host has hung** is caught.
 
 For each uplink it overhears (deduplicated to one per `(type,src,dst,seq)`):
@@ -970,7 +977,7 @@ All intervals live in `mesh.h` and can be adjusted without touching logic:
 | `MESH_RECOVER_MS` | 10000 | root-node post-boot recovery window |
 | `MESH_LINK_RETRIES` | 1 | link retransmits (timeout is derived, see MAC) |
 | `MESH_TX_BACKOFF_MIN_MS` / `MESH_TX_BACKOFF_MAX_MS` | 40 / 1280 | queued-frame backoff after a refused send (window bounds, doubles per attempt; the delay waited is drawn from the window's upper half, so 20-40 ms at first) |
-| `MESH_TX_FAST_MS` / `MESH_TX_FAST_JITTER_MS` | 10 / 30 | fast drain delay for a point-to-point frame (base + random jitter, which link ACKs skip) before it is sent, instead of waiting for the 200 ms housekeeping tick |
+| `MESH_TX_FAST_MS` / `MESH_TX_FAST_JITTER_MS` | 10 / 30 | fast drain delay for a point-to-point frame (base + random jitter) before it is sent, instead of waiting for the 200 ms housekeeping tick |
 | `MESH_DEFAULT_TTL` | 4 | max hops: frame TTL, and the tree depth a node will attach at |
 | `MESH_NEIGHBOR_MAX` | 8 | tracked neighbours per node |
 | `MESH_PARENT_HYSTERESIS` | 1 | cost margin required to switch parent |
@@ -1149,24 +1156,24 @@ average-2-hop 14-node tree at SF8, 4.9%).
 ### Punch throughput
 
 A WiRoc *punch* round trip costs: one **uplink** `DATA` (15-byte payload -> 18-byte
-frame) over `d_avg` hops; one **`LINK_ACK`** (4 bytes) from the root node (relay nodes
-use the implicit ACK, which costs no frame); one **downlink** ACK `DATA` (7-byte payload
+frame) over `d_avg` hops; one **downlink** ACK `DATA` (7-byte payload
 -> 10-byte frame) **steered back down the tree**, so it also costs `d_avg` hops rather than one
-transmission per relay node; and one further **`LINK_ACK`** from that downlink's target
-for the same reason -- the last hop of each leg terminates at a node with no forward left
-to overhear. (Here `airN` is the airtime of an N-byte frame, so
+transmission per relay node (a relay's uplink pending is retired by overhearing this
+application ACK, so the root spends no separate LINK_ACK on the uplink); and one
+**`LINK_ACK`** from that downlink's target -- the downlink's last hop terminates at a node
+with no forward left to overhear. (Here `airN` is the airtime of an N-byte frame, so
 `air4` is a 4-byte `LINK_ACK`, `air10` a 10-byte downlink and `air18` an 18-byte
-uplink.) One exchange is therefore `d_avg*(air18 + air10) + 2*air4`
-of airtime when the origin is not a direct child, and `d_avg*(air18 + air10)` (both ACKs
-absent) when it is: a punch from a **direct child** of the root node crosses no relay,
+uplink.) One exchange is therefore `d_avg*(air18 + air10) + air4`
+of airtime when the origin is not a direct child, and `d_avg*(air18 + air10)` (no LINK_ACK)
+when it is: a punch from a **direct child** of the root node crosses no relay,
 so both of its single hops are left to the application-layer ACK. The network-wide rate
 (one exchange at a time, error-free channel, no
 retransmits) is `60 / exchange` punches per minute. Retries, busy backoff and per-hop
 implicit-ACK waits make these figures upper bounds. They are also **airtime only** --
 the store-and-forward wait between hops is quantified under *Realistic throughput* below.
 
-**Punches per minute, network-wide** (15-byte uplink / 7-byte downlink; both `LINK_ACK`
-terms are included for every origin, so a punch from a direct child is slightly faster
+**Punches per minute, network-wide** (15-byte uplink / 7-byte downlink; the `LINK_ACK`
+term is included for every origin, so a punch from a direct child is slightly faster
 than shown).
 
 `nodes` is the number of **non-root nodes** (the root node, address 1, is not
@@ -1236,15 +1243,15 @@ average 2 hops:
 relay nodes = 10 (M + 4 + 5)   d_avg = 2.1
 ```
 
-| tree | uplink unicast `d_avg x 369 ms` | `LINK_ACK` x2 (root + target) | steered ACK unicast `d_avg x 289 ms` | exchange | punches/min |
+| tree | uplink unicast `d_avg x 369 ms` | `LINK_ACK` (target) | steered ACK unicast `d_avg x 289 ms` | exchange | punches/min |
 |---|---|---|---|---|---|
-| deep tree | 1328 ms | 2 x 246 = 492 ms | **3.6 x 289 = 1040 ms** | 2860 ms | 21 |
-| average 1.5 hops | 554 ms | 2 x 246 = 492 ms | **1.5 x 289 = 434 ms** | 1480 ms | **41** |
-| average 2 hops | 775 ms | 2 x 246 = 492 ms | **2.1 x 289 = 607 ms** | 1874 ms | 32 |
+| deep tree | 1328 ms | 1 x 246 = 246 ms | **3.6 x 289 = 1040 ms** | 2614 ms | 23 |
+| average 1.5 hops | 554 ms | 1 x 246 = 246 ms | **1.5 x 289 = 434 ms** | 1234 ms | **49** |
+| average 2 hops | 775 ms | 1 x 246 = 246 ms | **2.1 x 289 = 607 ms** | 1628 ms | 37 |
 
-(`LINK_ACK` is a 4-byte frame -- 246 ms at SF8 -- sent by the root node for the uplink
-and by the downlink's target for the last hop of the return leg; both are absent for a
-punch whose origin is a direct child.)
+(`LINK_ACK` is a 4-byte frame -- 246 ms at SF8 -- sent only by the downlink's target
+for the last hop of the return leg; it is absent for a punch whose origin is a direct
+child.)
 
 So the **average 1.5-hop tree** is the best case: it has the shortest uplinks *and* the
 shortest steered ACK. The deep tree is the worst case for throughput (longest paths
@@ -1261,17 +1268,15 @@ heard a frame. In practice each hop also pays a **store-and-forward wait**: ever
 transmission is queued and drained later, so the gap between hearing a frame and
 forwarding it is dead air. That wait is set by whichever drains the queue first:
 
-* the **fast forward path** -- a point-to-point frame (data, link-ack, claim,
+* the **fast forward path** -- a point-to-point frame (data, claim,
   topology) arms a one-shot timer that drains it `MESH_TX_FAST_MS` (10 ms) plus a
-  random jitter of up to `MESH_TX_FAST_JITTER_MS` (30 ms) later (a link ACK skips
-  the jitter); and
+  random jitter of up to `MESH_TX_FAST_JITTER_MS` (30 ms) later; and
 * the **housekeeping tick** -- a broadcast/flood frame (dst = NONE) waits for the
   next `MESH_TIMER_PERIOD_MS` (200 ms) tick, whose per-node phase is what spreads
   competing flood relays.
 
-The punch exchange is point-to-point, so its relayed hops -- and both
-`LINK_ACK`s (the root's and the downlink target's) -- ride the fast path (the
-origin's uplink and the root's downlink
+The punch exchange is point-to-point, so its relayed hops -- and the downlink
+`LINK_ACK` -- ride the fast path (the origin's uplink and the root's downlink
 first hop are host-originated and sent immediately). **Every relayed hop waits on
 average 25 ms** (`10 + 30/2`), uniformly 10-40 ms, instead of half a tick. The
 exchange has about `d_avg` hops on the uplink and `d_avg` on the steered-ACK leg,

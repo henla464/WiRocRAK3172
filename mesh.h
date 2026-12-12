@@ -237,8 +237,11 @@ bool    mesh_send_uplink(const uint8_t *payload, uint8_t len);
 #define MESH_TX_FAST_MS          10     /* base delay before an immediate drain */
 #define MESH_TX_FAST_JITTER_MS   30     /* random extra, decorrelates forwarders; ACKs skip it */
 
-/* Root only: flood a payload down to a specific node (0 on failure). */
-bool    mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len);
+/* Root only: flood a payload down to a specific node (0 on failure).
+ * `skip_lbt` bypasses the listen-before-talk gate -- used only for the
+ * auto-ACK, whose reply would otherwise be suppressed by the residual RSSI of
+ * the frame it is answering. */
+bool    mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool skip_lbt);
 
 /* Derived per-hop ACK timeout (ms) for the current datarate: ~2x the airtime
  * of a maximum-length data frame. Reported by ATC+MESHSTATE. */
@@ -304,6 +307,12 @@ typedef struct {
 /* Copy out the last captured bad topology frame and clear it.  Returns false
  * when none has been captured since the previous take. */
 bool mesh_topo_diag_take(mesh_topo_diag_t *out);
+
+/* Auto-ACK diagnostic: the last data-uplink ack attempt's punch origin and why
+ * the ack was not sent (0 = ack sent, 1 = wiroc_ack_requested() false,
+ * 2 = dst < 2, 3 = LBT busy, 4 = psend refused).  Clears on take; returns
+ * false when no ack attempt has been seen since the previous take. */
+bool mesh_ack_diag_take(uint8_t *src, uint8_t *reason);
 
 /* --- M7 standby root -------------------------------------------------- */
 /* A standby root is a "shadow root" placed within earshot of the active

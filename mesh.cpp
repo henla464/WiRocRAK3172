@@ -194,6 +194,14 @@ static uint32_t s_air_data;
  * never heard (rx_assign), or heard and then not adopted (rx_assign - adopt). */
 static uint16_t s_tx_ok;                        /* psend accepted              */
 static uint16_t s_tx_busy;                      /* refused: radio busy or LBT  */
+static uint8_t  s_tx_refuse_reason;             /* last refusal: 3=LBT 4=psend */
+
+/* Auto-ACK diagnostic: the last data-uplink ack attempt's origin and why the
+ * ack was not sent.  reason: 0=ack sent, 1=wiroc_ack_requested() false,
+ * 2=dst<2, 3=LBT busy, 4=psend refused. */
+static uint8_t s_ack_diag_src;
+static uint8_t s_ack_diag_reason;
+static bool    s_ack_diag_have;
 static uint16_t s_tx_assign;                    /* ADDR_ASSIGN queued for TX   */
 static uint16_t s_rx_any;                        /* frames decoded off the air  */
 static uint16_t s_rx_assign;                    /* ADDR_ASSIGN decoded         */
@@ -553,7 +561,7 @@ static uint32_t mesh_tx_backoff_draw(void)
  * window).  Returns false when the radio is busy; the caller decides whether
  * to back off (queued mesh traffic) or report busy to the host (host-originated
  * traffic, which owns the retry). */
-static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len)
+static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len, bool skip_lbt)
 {
     mesh_header_t h;
     uint32_t air;
@@ -565,14 +573,17 @@ static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len)
     if (mesh_is_standby()) {
         return false;
     }
-    if (lbt_channel_busy()) {
+    if (!skip_lbt && lbt_channel_busy()) {
         s_tx_busy++;
+        s_tx_refuse_reason = 3;
         return false;
     }
     if (!api.lora.psend(len, (uint8_t *)frame, false)) {
         s_tx_busy++;
+        s_tx_refuse_reason = 4;
         return false;
     }
+    s_tx_refuse_reason = 0;
     s_tx_ok++;
     /* The red LED reflects host-originated ATC+SEND only; light it here too so
      * a relay/beacon/claim/ACK hop is visible.  send_cb() clears it on TxDone. */
@@ -629,7 +640,7 @@ static void mesh_tx_drain(void)
         return;                             /* still in the post-busy backoff */
     }
     /* A queued frame is tried as soon as the backoff has elapsed. */
-    if (mesh_tx_radio_send(s_txq[s_txq_head].buf, s_txq[s_txq_head].len)) {
+    if (mesh_tx_radio_send(s_txq[s_txq_head].buf, s_txq[s_txq_head].len, false)) {
         s_txq_head = (uint8_t)((s_txq_head + 1) % MESH_TX_QUEUE_SIZE);
         s_txq_count--;
         s_tx_backoff_ms = MESH_TX_BACKOFF_MIN_MS;   /* reset after a clean send */
@@ -2315,7 +2326,7 @@ bool mesh_send_uplink(const uint8_t *payload, uint8_t len)
     /* Host message: one immediate attempt.  If the channel is busy we return
      * false so the host backs off and resends -- the module does not queue or
      * retry it. */
-    if (!mesh_tx_radio_send(frame, flen)) {
+    if (!mesh_tx_radio_send(frame, flen, false)) {
         return false;
     }
     s_tx_host++;
@@ -2360,7 +2371,11 @@ static void mesh_send_link_ack(uint8_t acked_src, uint8_t acked_seq)
     payload[0] = acked_seq;
     flen = mesh_build_frame(frame, MESH_TYPE_LINK_ACK, mesh_get_address(),
                             acked_src, 0, 0, payload, 1);
-    mesh_tx_enqueue(frame, flen, true);
+    /* Immediate, and no LBT gate: this answers the frame just received, so the
+     * channel's residual RSSI is that frame -- a busy read would suppress the
+     * ACK for the very hop it confirms.  A refused send is dropped: the hop is
+     * still covered by the app-layer ACK and the sender's own retries. */
+    (void)mesh_tx_radio_send(frame, flen, true);
 }
 
 static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
@@ -2412,10 +2427,19 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
             wiroc_ack_requested(payload, plen, 0, ackHash)) {
             uint8_t ack[7] = {0x85, ackHash[0], ackHash[1],
                               ackHash[0], ackHash[1], ackHash[0], ackHash[1]};
-            if (mesh_send_downlink(h->src, ack, sizeof(ack))) {
+            if (mesh_send_downlink(h->src, ack, sizeof(ack), true)) {
                 status = 0x80;
+                s_ack_diag_reason = 0;
+            } else if (h->src < MESH_FIRST_NONROOT_ADDR) {
+                s_ack_diag_reason = 2;
+            } else {
+                s_ack_diag_reason = s_tx_refuse_reason;  /* 3 = LBT, 4 = psend */
             }
+        } else {
+            s_ack_diag_reason = 1;
         }
+        s_ack_diag_src  = h->src;
+        s_ack_diag_have = true;
         mesh_deliver_to_host(payload, plen, h->src, status);
         if (!addressed) {
             /* Record the key the relay's own forward will carry, so that copy
@@ -2429,17 +2453,12 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
                                    mesh_get_address(), h->seq);
             return;                     /* the acked origin's own hop, not ours */
         }
-        /* A relay node clears its pending on the next hop's forward (implicit
-         * ACK); the root has no next hop to overhear, so it answers with an
-         * explicit LINK_ACK.  The exception is a direct child of the root: its
-         * single hop is confirmed by the application-layer ACK (see
-         * mesh_send_uplink), so the root does not spend a LINK_ACK frame on it.
-         * A direct child's uplink is the only one that arrives at the full TTL
-         * (a relay is only ever in the path of deeper uplinks, which it
-         * decrements), so h->hops identifies it exactly. */
-        if (h->hops < MESH_DEFAULT_TTL) {
-            mesh_send_link_ack(h->src, h->seq);
-        }
+        /* No LINK_ACK here: a relay that handed us this frame clears its
+         * pending by overhearing the application-layer ACK (the 0x85 downlink
+         * we send below, hash-matched in mesh_ack_matches_pending_up).  A data
+         * frame that asks for no application ACK therefore gets no last-hop
+         * confirmation and relies on the relay's own retries -- accepted, since
+         * WiRoc data frames are app-acked (by the module or the host). */
         return;
     }
     if (h->dst != mesh_get_address()) {
@@ -2523,7 +2542,7 @@ static uint8_t mesh_child_for(uint8_t dst)
 /* Root: send a payload down to a specific node.  Steered hop by hop via the
  * subtree bitmaps, so the frame is on air once per hop instead of once per
  * relay node. */
-bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len)
+bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool skip_lbt)
 {
     uint8_t frame[MESH_MAX_FRAME];
     uint8_t flen;
@@ -2543,7 +2562,7 @@ bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len)
 
     /* Host-originated: one immediate attempt; a busy channel goes back to the
      * host as a busy status (it owns the backoff / resend). */
-    if (!mesh_tx_radio_send(frame, flen)) {
+    if (!mesh_tx_radio_send(frame, flen, skip_lbt)) {
         return false;
     }
     /* Arm the hop ACK so a lost hop is retried by the mesh MAC (implicit link
@@ -2632,10 +2651,10 @@ static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload
         }
         mesh_deliver_to_host(payload, plen, h->src, 0);
         /* The path ends here, so there is no next hop whose forward our parent
-         * could overhear; we ack the final hop ourselves, the mirror of the
-         * root acking an uplink it terminated.  A direct child of the root
-         * sees the full TTL (no relay touched the frame) and is skipped: that
-         * hop is the root's own and it did not arm it (mesh_send_downlink). */
+         * could overhear; we ack the final hop ourselves.  A direct child of
+         * the root sees the full TTL (no relay touched the frame) and is
+         * skipped: that hop is the root's own and it did not arm it
+         * (mesh_send_downlink). */
         if (h->hops < MESH_DEFAULT_TTL) {
             mesh_send_link_ack(h->src, h->seq);
         }
@@ -3088,6 +3107,17 @@ bool mesh_topo_diag_take(mesh_topo_diag_t *out)
     }
     *out = s_topo_diag;
     s_topo_diag_have = false;
+    return true;
+}
+
+bool mesh_ack_diag_take(uint8_t *src, uint8_t *reason)
+{
+    if (src == NULL || reason == NULL || !s_ack_diag_have) {
+        return false;
+    }
+    *src    = s_ack_diag_src;
+    *reason = s_ack_diag_reason;
+    s_ack_diag_have = false;
     return true;
 }
 

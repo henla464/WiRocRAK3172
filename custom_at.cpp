@@ -31,6 +31,7 @@ int standbyroot_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param);
+int meshackdiag_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshnodedeviceid_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int lbt_handler(SERIAL_PORT port, char *cmd, stParam *param);
 void send_cb(void);
@@ -137,6 +138,10 @@ bool init_mesh_at(void)
 	ok &= api.system.atMode.add((char *)"MESHTOPODIAG",
 								(char *)"Read back the last topology frame that arrived malformed (length/count mismatch or out-of-range link cost); empty when none since the last read. Usage: ATC+MESHTOPODIAG=?",
 								(char *)"MESHTOPODIAG", meshtopodiag_handler,
+								RAK_ATCMD_PERM_READ);
+	ok &= api.system.atMode.add((char *)"MESHACKDIAG",
+								(char *)"Read back why the last data-uplink auto-ACK was or was not sent. Usage: ATC+MESHACKDIAG=?",
+								(char *)"MESHACKDIAG", meshackdiag_handler,
 								RAK_ATCMD_PERM_READ);
 	ok &= api.system.atMode.add((char *)"MESHNODEDEVICEID",
 								(char *)"Set the 6-byte mesh node device id (12 hex chars). Usage: ATC+MESHNODEDEVICEID=<12 hex> / ATC+MESHNODEDEVICEID=?",
@@ -550,6 +555,29 @@ int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
 			{
 				atcmd_printf("%02X", d.payload[i]);
 			}
+		}
+		atcmd_printf("\r\n");
+		return AT_NO_STATUS;
+	}
+	return AT_PARAM_ERROR;
+}
+
+/**
+ * @brief Read back why the last data-uplink auto-ACK was or was not sent.
+ *
+ * Empty when no ack attempt has been seen since the last read; otherwise
+ * `<src>:<reason>` with reason 0 = ack sent, 1 = wiroc_ack_requested() false,
+ * 2 = dst < 2, 3 = LBT busy, 4 = psend refused.
+ */
+int meshackdiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
+{
+	if ((param->argc == 1 && !strcmp(param->argv[0], "?")) || param->argc == 0)
+	{
+		uint8_t src, reason;
+		atcmd_printf("%s=", cmd);
+		if (mesh_ack_diag_take(&src, &reason))
+		{
+			atcmd_printf("%d:%d", src, reason);
 		}
 		atcmd_printf("\r\n");
 		return AT_NO_STATUS;
@@ -1585,7 +1613,7 @@ int send_handler(SERIAL_PORT port, char *cmd, stParam *param)
         if (mesh_is_root() && destAddr >= MESH_FIRST_NONROOT_ADDR)
         {
             // Root sending to a specific node: flooded downlink.
-            sentOK = mesh_send_downlink(destAddr, lora_data, (uint8_t)(datalen / 2));
+            sentOK = mesh_send_downlink(destAddr, lora_data, (uint8_t)(datalen / 2), false);
         }
         else
         {
@@ -1648,10 +1676,9 @@ bool send_ack(bool drf1268dsCompatMode, uint8_t channelNumber, uint8_t calculate
     uint8_t ackMsg[8];
     uint8_t *startAck;
 
-    /* Listen before talk: an ACK into a busy channel only collides -- the
-     * punch that asked for it is retried by the sender. */
-    if (lbt_channel_busy())
-        return false;
+    /* No LBT gate here: the ACK answers the frame just received, so the
+     * channel's residual RSSI is that frame, not competing traffic -- and a
+     * busy read would suppress the ACK for the very punch that asked for it. */
     if (drf1268dsCompatMode) {
         ackMsg[0] = channelNumber;
         startAck = ackMsg+1;
