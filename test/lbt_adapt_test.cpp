@@ -33,10 +33,10 @@ int main()
     CHECK(lbt_adapt_threshold(-92, noise, d3, 60, 5, true) == -91);
     CHECK(lbt_adapt_threshold(-92, noise, d3, 60, 0, false) == -91);
 
-    /* Rarely deferred but retrying, downlink decoded fine -> lower. */
+    /* Rarely deferred but retrying, receive link decoded fine -> lower. */
     CHECK(lbt_adapt_threshold(-92, noise, d3, 10, 30, true) == -93);
 
-    /* Retrying and the downlink looks bad -> link margin, not LBT: freeze. */
+    /* Retrying and the receive link looks bad -> link margin, not LBT: freeze. */
     CHECK(lbt_adapt_threshold(-92, noise, d3, 10, 30, false) == -92);
 
     /* Retrying hard and busy: the rules disagree, so hold. */

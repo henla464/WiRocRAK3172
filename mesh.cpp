@@ -120,8 +120,8 @@ static uint8_t s_txq_count;
 
 /* The type is part of the key: control frames and data frames cycle their
  * own 5-bit sequence counters (s_bcast_seq / s_data_seq) independently, so
- * keying on (src,seq) alone makes a claim and an uplink of the same seq
- * collide and silently drops the uplink.
+ * keying on (src,seq) alone makes a claim and a rootward frame of the same seq
+ * collide and silently drops the rootward frame.
  *
  * The age bound is what keeps a rebooted sender working: its counters restart
  * at 0, and without expiry the receiver's ring would still hold the previous
@@ -135,7 +135,7 @@ static uint8_t s_txq_count;
  * frames/s: the receiver dropped a new frame as a duplicate of the one sent 32
  * frames earlier, and the host's retries kept the rate over the line.  5 s
  * leaves room for ~6 frames/s on one key. */
-#define MESH_DEDUP_MS       30000
+#define MESH_DEDUP_MS       10000
 #define MESH_DEDUP_DATA_MS  5000
 
 typedef struct {
@@ -173,9 +173,12 @@ static mesh_route_t s_route;                    /* our route to the root    */
 static uint32_t s_beacon_next_ms;               /* next beacon transmission   */
 static uint32_t s_beacon_interval_ms;           /* adaptive beacon interval   */
 static uint32_t s_relay_last_ms;                /* last forward for a child    */
-static uint8_t  s_data_seq;                     /* rotating seq for uplink    */
+static uint8_t  s_data_seq;                     /* rotating seq, data frames  */
 static int16_t  s_rx_rssi;                      /* last received radio metrics*/
 static int8_t   s_rx_snr;
+static uint32_t s_rx_gap_ms;                    /* ms since the previous frame
+                                                  * of any type (0 = unknown,
+                                                  * nothing received yet) */
 
 /* --- Radio parameters (read from the P2P driver, used for airtime maths) --- */
 static uint8_t  s_sf;                           /* active spreading factor    */
@@ -196,7 +199,7 @@ static uint16_t s_tx_ok;                        /* psend accepted              *
 static uint16_t s_tx_busy;                      /* refused: radio busy or LBT  */
 static uint8_t  s_tx_refuse_reason;             /* last refusal: 3=LBT 4=psend */
 
-/* Auto-ACK diagnostic: the last data-uplink ack attempt's origin and why the
+/* Auto-ACK diagnostic: the last DATA_ROOTWARD ack attempt's origin and why the
  * ack was not sent.  reason: 0=ack sent, 1=wiroc_ack_requested() false,
  * 2=dst<2, 3=LBT busy, 4=psend refused. */
 static uint8_t s_ack_diag_src;
@@ -206,8 +209,8 @@ static uint16_t s_tx_assign;                    /* ADDR_ASSIGN queued for TX   *
 static uint16_t s_rx_any;                        /* frames decoded off the air  */
 static uint16_t s_rx_assign;                    /* ADDR_ASSIGN decoded         */
 static uint16_t s_adopt;                        /* ADDR_ASSIGN assigned to us  */
-static uint16_t s_tx_host;                      /* host uplinks handed to radio */
-static uint16_t s_rx_downlink;                  /* DATA_DOWNLINK delivered to host */
+static uint16_t s_tx_host;                      /* host rootward frames handed to radio */
+static uint16_t s_rx_downlink;                  /* DATA_NODEWARD delivered to host */
 static uint8_t  s_last_type;                    /* wire type of the last frame */
 
 /* --- Channel access (listen before talk) -------------------------------- */
@@ -219,8 +222,8 @@ static uint32_t s_rand_state;                   /* xorshift PRNG state         *
 static bool     s_tx_fast_armed;                /* fast-drain one-shot is armed */
 
 /* Last unicast frame awaiting a hop ACK (M4).  One slot per direction: a relay
- * in the middle of the tree can have an uplink and a downlink in flight at the
- * same time. */
+ * in the middle of the tree can have a rootward and a nodeward frame in flight
+ * at the same time. */
 enum { MESH_PEND_UP = 0, MESH_PEND_DOWN, MESH_PEND_N };
 typedef struct {
     bool     active;
@@ -311,15 +314,16 @@ static uint32_t s_topo_next_ms;
 /* --- M7: standby root (silent shadow root) --------------------------- */
 /* A standby transmits nothing (single silence gate in mesh_tx_radio_send).  It
  * otherwise mirrors the root: it shadows the address <-> device-id map and
- * topology from the rootward control frames it overhears, mirrors uplinks to its
- * host, and -- if the active root stops answering -- promotes itself (see the
+ * topology from the rootward control frames it overhears, mirrors rootward frames
+ * to its host, and -- if the active root stops answering -- promotes itself (see the
  * M7 section).  s_root_alive_ms is refreshed by every frame from the root and
- * drives the backstop; the probe tracks one overheard uplink at a time, expecting
- * the application ACK (a downlink back to the origin) within PROBE_MS. */
+ * drives the backstop; the probe tracks one overheard rootward frame at a time,
+ * expecting the application ACK (a nodeward frame back to the origin) within
+ * PROBE_MS. */
 static bool     s_root_seen;      /* a root frame has been heard (gates probe)*/
 static uint32_t s_root_alive_ms;  /* last frame heard from the root         */
-static bool     s_probe_active;     /* an uplink probe is in flight             */
-static uint8_t  s_probe_src;        /* the probed uplink's origin               */
+static bool     s_probe_active;     /* a rootward-frame probe is in flight      */
+static uint8_t  s_probe_src;        /* the probed rootward frame's origin       */
 static uint32_t s_probe_deadline;   /* when an unconfirmed probe becomes a miss  */
 static uint8_t  s_probe_miss;       /* consecutive unacked probes               */
 static uint32_t s_probe_first_ms;   /* when the current miss run started        */
@@ -503,14 +507,14 @@ static void mesh_state_clear(void)
 
 /* Returns true when (type,src,dst,seq) was already seen (drop as duplicate).
  * `dst` separates the streams one node multiplexes onto one seq counter -- the
- * root's downlinks to different children, a relay's link acks to different
+ * root's nodeward frames to different children, a relay's link acks to different
  * parents -- which otherwise suppress each other. */
 static bool mesh_dedup_check(uint8_t type, uint8_t src, uint8_t dst, uint8_t seq)
 {
     uint32_t now = millis();
     uint32_t window = MESH_DEDUP_MS;
 
-    if (type == MESH_TYPE_DATA_UPLINK || type == MESH_TYPE_DATA_DOWNLINK ||
+    if (type == MESH_TYPE_DATA_ROOTWARD || type == MESH_TYPE_DATA_NODEWARD ||
         type == MESH_TYPE_LINK_ACK) {
         window = MESH_DEDUP_DATA_MS;
     }
@@ -591,7 +595,7 @@ static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len, bool skip_lbt)
     /* Overhead accounting: bucket the frame's airtime as data or control. */
     mesh_wire_decode(frame, &h);
     air = mesh_frame_airtime_ms(len);
-    if (h.type == MESH_TYPE_DATA_UPLINK || h.type == MESH_TYPE_DATA_DOWNLINK) {
+    if (h.type == MESH_TYPE_DATA_ROOTWARD || h.type == MESH_TYPE_DATA_NODEWARD) {
         s_air_data += air;
     } else {
         s_air_ctrl += air;
@@ -599,19 +603,19 @@ static bool mesh_tx_radio_send(const uint8_t *frame, uint8_t len, bool skip_lbt)
     return true;
 }
 
-/* Mark a still-queued DATA_UPLINK for (src, seq) as cancelled, so the drain
+/* Mark a still-queued DATA_ROOTWARD for (src, seq) as cancelled, so the drain
  * drops it instead of putting it on air.  Used when the root is already known
  * to hold that frame, which makes our forward pure airtime -- see
- * mesh_rx_data_downlink().  Only the queue is touched; the caller owns the
+ * mesh_rx_data_nodeward().  Only the queue is touched; the caller owns the
  * pending slot. */
-static void mesh_tx_cancel_uplink(uint8_t src, uint8_t seq)
+static void mesh_tx_cancel_rootward(uint8_t src, uint8_t seq)
 {
     for (uint8_t i = 0, idx = s_txq_head; i < s_txq_count; i++) {
         mesh_header_t h;
 
         if (s_txq[idx].len >= MESH_HEADER_SIZE) {
             mesh_wire_decode(s_txq[idx].buf, &h);
-            if (h.type == MESH_TYPE_DATA_UPLINK && h.src == src && h.seq == seq) {
+            if (h.type == MESH_TYPE_DATA_ROOTWARD && h.src == src && h.seq == seq) {
                 s_txq[idx].cancelled = true;
             }
         }
@@ -624,7 +628,7 @@ static void mesh_tx_drain(void)
     uint32_t now;
 
     /* A frame that became redundant while it waited is dropped rather than
-     * transmitted -- see mesh_tx_cancel_uplink().  No backoff and no radio
+     * transmitted -- see mesh_tx_cancel_rootward().  No backoff and no radio
      * access, so the next frame gets its turn on this same tick.  This loop's
      * own count test also covers the empty queue, so there is no separate
      * early return before it. */
@@ -1039,7 +1043,7 @@ static void mesh_beacon_fast(void)
 }
 
 /* A node is a relay while a child has recently declared itself to us: a
- * rootward unicast (uplink or claim) addressed to us, a periodic ADDR_ALIVE
+ * rootward unicast (DATA_ROOTWARD or claim) addressed to us, a periodic ADDR_ALIVE
  * aggregate addressed to us, or a beacon from a child we already know.  Only a
  * node that selected us as its parent ever does that.  A childless node is a
  * leaf and beacons more slowly. */
@@ -1120,7 +1124,7 @@ static void mesh_child_bm_claim(uint8_t owner, uint16_t bits, bool authoritative
 
 /* Root: directly assert that `owner` covers `addr` -- used by every
  * authoritative source (a beacon depth-match confirming a direct child, or
- * an uplink/claim/topology report's last_hop).  Shares the same protection
+ * a DATA_ROOTWARD/claim/topology report's last_hop).  Shares the same protection
  * record as mesh_child_bm_claim, so a periodic ADDR_ALIVE snapshot cannot
  * immediately override this with a staler belief about the same address;
  * see mesh_rx_alive's use of mesh_bm_protected_elsewhere for the other
@@ -1142,7 +1146,7 @@ static void mesh_cover_claim(uint8_t addr, uint8_t owner)
  * our relay status.  `child` is the header `src` of the rootward unicast or
  * liveness aggregate it sent us -- trustworthy as "my direct child" only
  * when `direct` is true.  A liveness aggregate is single-hop by design, so
- * it is always direct; a forwarded uplink/claim preserves the *original*
+ * it is always direct; a forwarded DATA_ROOTWARD/claim preserves the *original*
  * sender's address through every hop, so for those `direct` must reflect
  * whether this copy has actually traveled zero hops yet (h->hops ==
  * MESH_DEFAULT_TTL) -- otherwise `child` may be a deeper descendant reached
@@ -1164,7 +1168,7 @@ static void mesh_note_relay(uint8_t child, bool direct)
             if (was) {
                 /* A new child under an existing relay: publish the updated
                  * subtree promptly, so the root (liveness) and our parent
-                 * (downlink steering) can reach it without waiting a whole
+                 * (nodeward-frame steering) can reach it without waiting a whole
                  * aggregate interval. */
                 s_alive_next_ms = 0;
             }
@@ -1528,7 +1532,7 @@ static void mesh_relay_flood(const mesh_header_t *h, const uint8_t *payload, uin
  * the frame; the routing tree guarantees every attached node still receives the
  * flood from its own parent (a parent is never a leaf -- it forwarded a rootward
  * unicast from the child that chose it).  Only used for floods whose recipients
- * are all attached (ADDR_TABLE, DATA_DOWNLINK); joins/assigns, which must reach
+ * are all attached (ADDR_TABLE, DATA_NODEWARD); joins/assigns, which must reach
  * unattached nodes, are relayed by every *attached* node (an unattached one has
  * no route to contribute -- see mesh_rx_join_req). */
 static void mesh_relay_flood_gated(const mesh_header_t *h,
@@ -1749,7 +1753,7 @@ static void mesh_rx_addr_table(const mesh_header_t *h, const uint8_t *payload, u
 }
 
 /* ======================================================================= */
-/*  M3: neighbour table, parent selection and convergecast uplink         */
+/*  M3: neighbour table, parent selection and convergecast rootward routing */
 /* ======================================================================= */
 
 /* Map a smoothed SNR (0.1 dB units) to a small integer link cost.  Prefers
@@ -2184,7 +2188,7 @@ static void mesh_rx_beacon(const mesh_header_t *h, const uint8_t *payload, uint8
      * beacon never resets our own beacon back-off.  A node below us is exactly
      * one hop deeper, so any other depth proves it re-parented: drop the stale
      * child edge and map row, or we keep relaying a duplicate hop for every
-     * downlink addressed to it.  (Its claim/aggregate re-adds it if we are
+     * nodeward frame addressed to it.  (Its claim/aggregate re-adds it if we are
      * wrong.) */
     if (h->src >= MESH_FIRST_NONROOT_ADDR && s_child_heard_ms[h->src] != 0) {
         if (h->hops == (uint8_t)(mesh_get_hops() + 1)) {
@@ -2233,7 +2237,7 @@ static void mesh_rx_beacon(const mesh_header_t *h, const uint8_t *payload, uint8
             /* We just stopped covering it, but whoever sits above us still
              * holds our last (stale, still-including-it) aggregate -- the
              * mirror of mesh_note_relay's prompt publish on *gaining* a
-             * child. Without this, a downlink to the departed address can
+             * child. Without this, a nodeward frame to the departed address can
              * get steered down our now-wrong branch for up to a full
              * MESH_ALIVE_INTERVAL_MS before our next aggregate corrects it. */
             s_alive_next_ms = 0;
@@ -2300,7 +2304,7 @@ static void mesh_pending_tick(uint32_t now)
     }
 }
 
-bool mesh_send_uplink(const uint8_t *payload, uint8_t len)
+bool mesh_send_rootward(const uint8_t *payload, uint8_t len)
 {
     uint8_t frame[MESH_MAX_FRAME];
     uint8_t flen;
@@ -2319,7 +2323,7 @@ bool mesh_send_uplink(const uint8_t *payload, uint8_t len)
     }
     seq = s_data_seq;
     s_data_seq = (uint8_t)((s_data_seq + 1) & 0x1F);
-    flen = mesh_build_frame(frame, MESH_TYPE_DATA_UPLINK,
+    flen = mesh_build_frame(frame, MESH_TYPE_DATA_ROOTWARD,
                             mesh_get_address(), s_route.parent_addr,
                             MESH_DEFAULT_TTL, seq, payload, len);
 
@@ -2359,9 +2363,10 @@ static void mesh_deliver_to_host(const uint8_t *payload, uint8_t len, uint8_t sr
     MessageQueue_enQueue(&incomingMessageQueue, &msg);
 }
 
-/* Explicit link ACK: the root has no next hop to forward to, so it acks the
- * uplink it just delivered by (origin,seq); relays clear on the same key.
- * The acked origin rides in the header `dst`, so the payload is just the seq. */
+/* Explicit link ACK: the target of a DATA_NODEWARD has no next hop to forward
+ * to, so it acks the frame it just delivered by (origin,seq); relays clear
+ * their pending on the same key. The acked origin rides in the header `dst`,
+ * so the payload is just the seq. */
 static void mesh_send_link_ack(uint8_t acked_src, uint8_t acked_seq)
 {
     uint8_t frame[MESH_MAX_FRAME];
@@ -2378,16 +2383,17 @@ static void mesh_send_link_ack(uint8_t acked_src, uint8_t acked_seq)
     (void)mesh_tx_radio_send(frame, flen, true);
 }
 
-static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
+static void mesh_rx_data_rootward(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
 {
     uint8_t frame[MESH_MAX_FRAME];
     uint8_t flen;
 
     if (mesh_is_standby()) {
-        /* Passive observer (M7): mirror the uplink to our own host exactly as
-         * the root delivers the uplinks it receives, then probe for the
-         * root's application ACK.  Only one probe is in flight at a time, so
-         * a node's two quick uplinks are not counted as two independent trials. */
+        /* Passive observer (M7): mirror the rootward frame to our own host
+         * exactly as the root delivers the rootward frames it receives, then
+         * probe for the root's application ACK.  Only one probe is in flight
+         * at a time, so a node's two quick rootward frames are not counted as
+         * two independent trials. */
         mesh_deliver_to_host(payload, plen, h->src, 0);
         if (!s_probe_active && s_root_seen &&
             s_rx_snr >= MESH_STANDBY_MIN_SNR) {
@@ -2398,7 +2404,7 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
         return;                         /* never forward / ack: an observer is silent */
     }
     if (mesh_is_root()) {
-        /* An uplink we were not the dst of is one we overheard on its way to
+        /* A rootward frame we were not the dst of is one we overheard on its way to
          * somebody else's parent -- the shared medium, not a hop of ours.  We
          * still deliver and ack it (it reached the root, a hop early, which is
          * worth having), but it must not feed the tree:
@@ -2409,7 +2415,7 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
          * that routes through a relay as our own direct child -- and stamp the
          * MESH_DIRECT_CLAIM_HOLD_MS protection, which then makes the real
          * relay's ADDR_ALIVE aggregate lose to it for 15 s and misroutes every
-         * downlink to that node. */
+         * nodeward frame to that node. */
         bool addressed = (h->dst == mesh_get_address());
 
         if (addressed) {
@@ -2418,16 +2424,16 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
         /* Module-sent application ACK, mirroring the plain-P2P auto-ACK: the
          * same 0x85 + hash x3 frame, so the host skips its own AckData when
          * bit 0x80 is set on the delivered message.  This goes out
-         * immediately -- mesh_send_downlink() calls mesh_tx_radio_send()
+         * immediately -- mesh_send_nodeward() calls mesh_tx_radio_send()
          * directly rather than queueing -- which is what the relay uses as its
-         * cue to drop its own now-redundant forward (mesh_rx_data_downlink). */
+         * cue to drop its own now-redundant forward (mesh_rx_data_nodeward). */
         uint8_t ackHash[2];
         uint8_t status = 0;
         if (service_lora_p2p_get_sendack() &&
             wiroc_ack_requested(payload, plen, 0, ackHash)) {
             uint8_t ack[7] = {0x85, ackHash[0], ackHash[1],
                               ackHash[0], ackHash[1], ackHash[0], ackHash[1]};
-            if (mesh_send_downlink(h->src, ack, sizeof(ack), true)) {
+            if (mesh_send_nodeward(h->src, ack, sizeof(ack), true)) {
                 status = 0x80;
                 s_ack_diag_reason = 0;
             } else if (h->src < MESH_FIRST_NONROOT_ADDR) {
@@ -2449,13 +2455,13 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
              * twice, and given a LINK_ACK it never needed.  The relay normally
              * cancels that forward, so this only has to cover the case where
              * our ACK did not reach it. */
-            (void)mesh_dedup_check(MESH_TYPE_DATA_UPLINK, h->src,
+            (void)mesh_dedup_check(MESH_TYPE_DATA_ROOTWARD, h->src,
                                    mesh_get_address(), h->seq);
             return;                     /* the acked origin's own hop, not ours */
         }
         /* No LINK_ACK here: a relay that handed us this frame clears its
-         * pending by overhearing the application-layer ACK (the 0x85 downlink
-         * we send below, hash-matched in mesh_ack_matches_pending_up).  A data
+         * pending by overhearing the application-layer ACK (the 0x85 nodeward
+         * frame we send below, hash-matched in mesh_ack_matches_pending_up).  A data
          * frame that asks for no application ACK therefore gets no last-hop
          * confirmation and relies on the relay's own retries -- accepted, since
          * WiRoc data frames are app-acked (by the module or the host). */
@@ -2484,7 +2490,7 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
     if (h->hops <= 1 || s_route.parent_addr == MESH_ADDR_NONE) {
         return;                         /* TTL exhausted / no route */
     }
-    flen = mesh_build_frame(frame, MESH_TYPE_DATA_UPLINK, h->src,
+    flen = mesh_build_frame(frame, MESH_TYPE_DATA_ROOTWARD, h->src,
                             s_route.parent_addr, (uint8_t)(h->hops - 1), h->seq,
                             payload, plen);
     if (mesh_send_frame(frame, flen)) {
@@ -2493,11 +2499,11 @@ static void mesh_rx_data_uplink(const mesh_header_t *h, const uint8_t *payload, 
     }
 }
 
-/* --- Downlink routing (M4) ---------------------------------------------- *
+/* --- Nodeward routing (M4) ----------------------------------------------- *
  * The tree the liveness plane already maintains is also a routing table: each
  * node holds, per child, the bitmap of the addresses alive in that child's
- * subtree (s_child_bm, refreshed by ADDR_ALIVE).  A downlink can therefore be
- * steered one hop down the branch that contains its target instead of being
+ * subtree (s_child_bm, refreshed by ADDR_ALIVE).  A nodeward frame can
+ * therefore be steered one hop down the branch that contains its target instead of being
  * flooded: only the node whose child's bitmap covers the target re-broadcasts,
  * so a delivery costs depth(target) transmissions, not one per relay node.
  * The liveness invariants make the lookup exact -- a relay always publishes an
@@ -2542,7 +2548,7 @@ static uint8_t mesh_child_for(uint8_t dst)
 /* Root: send a payload down to a specific node.  Steered hop by hop via the
  * subtree bitmaps, so the frame is on air once per hop instead of once per
  * relay node. */
-bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool skip_lbt)
+bool mesh_send_nodeward(uint8_t dst, const uint8_t *payload, uint8_t len, bool skip_lbt)
 {
     uint8_t frame[MESH_MAX_FRAME];
     uint8_t flen;
@@ -2556,9 +2562,9 @@ bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool s
     }
     seq = s_data_seq;
     s_data_seq = (uint8_t)((s_data_seq + 1) & 0x1F);
-    flen = mesh_build_frame(frame, MESH_TYPE_DATA_DOWNLINK, mesh_get_address(),
+    flen = mesh_build_frame(frame, MESH_TYPE_DATA_NODEWARD, mesh_get_address(),
                             dst, MESH_DEFAULT_TTL, seq, payload, len);
-    mesh_mark_seen(MESH_TYPE_DATA_DOWNLINK, mesh_get_address(), dst, seq, payload);
+    mesh_mark_seen(MESH_TYPE_DATA_NODEWARD, mesh_get_address(), dst, seq, payload);
 
     /* Host-originated: one immediate attempt; a busy channel goes back to the
      * host as a busy status (it owns the backoff / resend). */
@@ -2566,9 +2572,9 @@ bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool s
         return false;
     }
     /* Arm the hop ACK so a lost hop is retried by the mesh MAC (implicit link
-     * ACK), the mirror of mesh_send_uplink.  A direct child is the exception:
+     * ACK), the mirror of mesh_send_rootward.  A direct child is the exception:
      * that link is a single hop, so losing it costs the same to retry end to
-     * end, and the target sends no LINK_ACK for it (see mesh_rx_data_downlink);
+     * end, and the target sends no LINK_ACK for it (see mesh_rx_data_nodeward);
      * arming here would only spend MESH_LINK_RETRIES retransmissions that
      * nothing can confirm. */
     if (mesh_child_for(dst) != dst) {
@@ -2577,16 +2583,17 @@ bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool s
     return true;
 }
 
-/* Node: a downlink is steered down the tree.  The target delivers it to its
- * host; every other node relays it one hop further only when a child's subtree
- * bitmap covers the target, i.e. only the branch that leads to the target ever
- * re-broadcasts.  A node off that branch stays silent, so the frame follows a
- * single path of length depth(target) instead of flooding.  Every hop of that
- * path is then retried on its own: a relay clears its pending by overhearing the
- * next hop's forward, and the target -- which has no next hop -- clears its
- * parent's with an explicit LINK_ACK.  That recovers a lost hop with one
- * retransmission instead of the origin's whole uplink-and-downlink round trip,
- * which is what the application-layer ACK would otherwise take. */
+/* Node: a nodeward frame is steered down the tree.  The target delivers it to
+ * its host; every other node relays it one hop further only when a child's
+ * subtree bitmap covers the target, i.e. only the branch that leads to the
+ * target ever re-broadcasts.  A node off that branch stays silent, so the
+ * frame follows a single path of length depth(target) instead of flooding.
+ * Every hop of that path is then retried on its own: a relay clears its
+ * pending by overhearing the next hop's forward, and the target -- which has
+ * no next hop -- clears its parent's with an explicit LINK_ACK.  That
+ * recovers a lost hop with one retransmission instead of the origin's whole
+ * rootward-and-nodeward round trip, which is what the application-layer ACK
+ * would otherwise take. */
 /* True when `payload` is the application ACK for the very punch sitting in
  * MESH_PEND_UP -- not merely an ACK to the same node.
  *
@@ -2597,7 +2604,7 @@ bool mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool s
  *
  * The ACK frame is 0x85 followed by the 2-byte punch hash repeated three times;
  * it is built in send_ack() (custom_at.cpp, plain P2P, where a drf1268ds compat
- * channel byte may precede it) and in mesh_rx_data_uplink()'s root branch
+ * channel byte may precede it) and in mesh_rx_data_rootward()'s root branch
  * below.  Keep the three in step.  wiroc_ack_requested() recomputes the hash the
  * ACK must echo from the punch itself, and returns false for a payload that is
  * not an ACK-requesting punch -- in which case the root would not have acked it
@@ -2622,15 +2629,16 @@ static bool mesh_ack_matches_pending_up(const uint8_t *payload, uint8_t plen)
     return want[0] == payload[1] && want[1] == payload[2];
 }
 
-static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
+static void mesh_rx_data_nodeward(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
 {
     uint8_t frame[MESH_MAX_FRAME];
     uint8_t flen;
 
     if (mesh_is_standby()) {
-        /* The application ACK we are waiting for is a downlink from the root
-         * back to the origin of the probed uplink: a live, responsive root.
-         * Confirm the probe and reset the consecutive-miss run. */
+        /* The application ACK we are waiting for is a nodeward frame from the
+         * root back to the origin of the probed rootward frame: a live,
+         * responsive root.  Confirm the probe and reset the consecutive-miss
+         * run. */
         if (s_probe_active && h->src == MESH_ROOT_ADDR && h->dst == s_probe_src) {
             s_probe_active = false;
             s_probe_miss   = 0;
@@ -2640,7 +2648,7 @@ static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload
     if (h->dst == mesh_get_address()) {
         s_rx_downlink++;
         /* The end-to-end ACK for the punch we are still holding proves that
-         * uplink arrived, so stop retrying its hop -- the same reasoning that
+         * rootward frame arrived, so stop retrying its hop -- the same reasoning that
          * lets a direct child of the root arm no pending at all.  This is the
          * only thing that retires our pending once a relay's forward has been
          * cancelled (there is then no forward left for us to overhear), and it
@@ -2654,26 +2662,26 @@ static void mesh_rx_data_downlink(const mesh_header_t *h, const uint8_t *payload
          * could overhear; we ack the final hop ourselves.  A direct child of
          * the root sees the full TTL (no relay touched the frame) and is
          * skipped: that hop is the root's own and it did not arm it
-         * (mesh_send_downlink). */
+         * (mesh_send_nodeward). */
         if (h->hops < MESH_DEFAULT_TTL) {
             mesh_send_link_ack(h->src, h->seq);
         }
         return;
     }
     if (mesh_is_root()) {
-        return;                         /* the root originates downlinks */
+        return;                         /* the root originates nodeward frames */
     }
-    /* The root is acking a node we are still holding an uplink for, and the
-     * hash says it is that exact punch: it is already home, so our forward
-     * would be pure airtime -- and airtime that collides, because the root
-     * sends this ACK within a millisecond of overhearing the uplink while our
+    /* The root is acking a node we are still holding a rootward frame for, and
+     * the hash says it is that exact punch: it is already home, so our
+     * forward would be pure airtime -- and airtime that collides, because the
+     * root sends this ACK within a millisecond of overhearing the rootward frame while our
      * forward is still waiting out MESH_TX_FAST_MS plus jitter.  Drop the
      * queued frame and retire the pending; the ACK we are about to relay is
      * what tells the origin its punch arrived. */
     if (h->src == MESH_ROOT_ADDR && s_pending[MESH_PEND_UP].active &&
         s_pending[MESH_PEND_UP].src == h->dst &&
         mesh_ack_matches_pending_up(payload, plen)) {
-        mesh_tx_cancel_uplink(s_pending[MESH_PEND_UP].src,
+        mesh_tx_cancel_rootward(s_pending[MESH_PEND_UP].src,
                               s_pending[MESH_PEND_UP].seq);
         s_pending[MESH_PEND_UP].active = false;
     }
@@ -2800,7 +2808,7 @@ static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload
      * collision check above would stomp on the cover/topology state of
      * whoever actually already holds `want`. last_hop is whichever of our own
      * direct children actually handed us this claim -- same reasoning as
-     * mesh_rx_data_uplink's root branch. */
+     * mesh_rx_data_rootward's root branch. */
     mesh_cover_claim(addr, h->last_hop);
     if (plen >= MESH_NODE_DEVICE_ID_LEN + 1) {
         mesh_topo_note_parent(addr, payload[MESH_NODE_DEVICE_ID_LEN]);
@@ -2812,7 +2820,7 @@ static void mesh_root_apply_claim(const mesh_header_t *h, const uint8_t *payload
  * is just our node device id.
  *
  * This is a rootward message: it only has to reach the root, so we send it
- * hop-by-hop toward our parent (same discipline as DATA_UPLINK) rather than
+ * hop-by-hop toward our parent (same discipline as DATA_ROOTWARD) rather than
  * flooding -- the network-wide cost is O(hops) per claim instead of O(N).  When
  * we have no route yet (just booted, or just lost our parent) we fall back to a
  * flood so a route-less node is still discoverable.  Best-effort either way.
@@ -2870,16 +2878,18 @@ static void mesh_reclaim_backoff(void)
 /* Node: topology report.  Rootward (to the root) it carries our current
  * parent and every neighbour we hear, with its link cost, so the root can
  * assemble the whole node/link graph.  The header `src` is our address, so the
- * payload is `parent(1) | count(1) | {addr(1), cost(1)}*`.  The count rides
- * inside the (CRC'd) payload, not in the receive length, so a corrupted
- * receive length cannot inflate it.  Event-driven (attach, parent change) plus
- * a slow backstop; sent only once we hold a parent, so it is an O(hops)
- * rootward unicast, never a flood.  Best-effort -- the backstop recovers a
- * lost report. */
+ * payload is `parent(1) | count(1) | {addr<<4|cost}*` -- address (0..15) and
+ * cost (1..MESH_LINK_COST_WORST=9) each fit a nibble, so one byte carries both,
+ * the same packing the 3-byte header already uses for its own fields.  The
+ * count rides inside the (CRC'd) payload, not in the receive length, so a
+ * corrupted receive length cannot inflate it.  Event-driven (attach, parent
+ * change) plus a slow backstop; sent only once we hold a parent, so it is an
+ * O(hops) rootward unicast, never a flood.  Best-effort -- the backstop
+ * recovers a lost report. */
 static void mesh_send_topology(void)
 {
     uint8_t frame[MESH_MAX_FRAME];
-    uint8_t payload[2 + 2 * MESH_NEIGHBOR_MAX];
+    uint8_t payload[2 + MESH_NEIGHBOR_MAX];
     uint8_t flen;
     uint8_t plen = 2;
     uint8_t seq;
@@ -2898,8 +2908,7 @@ static void mesh_send_topology(void)
         if (s_neigh[i].addr == MESH_ADDR_NONE || s_neigh[i].addr == mesh_get_address()) {
             continue;
         }
-        payload[plen++] = s_neigh[i].addr;
-        payload[plen++] = s_neigh[i].link_cost;
+        payload[plen++] = (uint8_t)((s_neigh[i].addr << 4) | (s_neigh[i].link_cost & 0x0F));
         payload[1]++;
     }
     seq = s_bcast_seq;
@@ -2975,14 +2984,14 @@ static void mesh_forward_rootward(const mesh_header_t *h,
     uint8_t flen;
 
     /* last_hop is always our true one-hop neighbour here, the same as in
-     * mesh_rx_data_uplink -- h->src stays the frame's logical origin
+     * mesh_rx_data_rootward -- h->src stays the frame's logical origin
      * through every relay, but last_hop is set fresh at each one. */
     mesh_note_relay(h->last_hop, true);
     if (h->last_hop != h->src &&
         h->src >= MESH_FIRST_NONROOT_ADDR && h->src <= MESH_ADDR_MAX &&
         h->last_hop >= MESH_FIRST_NONROOT_ADDR && h->last_hop <= MESH_ADDR_MAX) {
         /* This claim/topology report also proves h->src is currently
-         * reachable via last_hop -- same reasoning as the uplink case. */
+         * reachable via last_hop -- same reasoning as the rootward-frame case. */
         s_child_bm[h->last_hop]   |= (uint16_t)(1u << h->src);
         s_child_bm_ms[h->last_hop] = millis();
         mesh_child_bm_claim(h->last_hop, (uint16_t)(1u << h->src), true);
@@ -3077,11 +3086,11 @@ static void mesh_topo_diag_capture(uint8_t src, const uint8_t *payload,
 {
     uint8_t cnt = (plen >= 2) ? payload[1] : 0;
     bool    bad = (plen < 2) || (cnt > MESH_TOPO_MAX_NEIGH) ||
-                  (plen != (uint8_t)(2 + 2 * cnt));
+                  (plen != (uint8_t)(2 + cnt));
 
     if (!bad) {
         for (uint8_t i = 0; i < cnt; i++) {
-            uint8_t c = payload[3 + 2 * i];
+            uint8_t c = payload[2 + i] & 0x0F;
             if (c < 1 || c > MESH_LINK_COST_WORST) {
                 bad = true;
                 break;
@@ -3094,6 +3103,9 @@ static void mesh_topo_diag_capture(uint8_t src, const uint8_t *payload,
     s_topo_diag.src         = src;
     s_topo_diag.plen        = plen;
     s_topo_diag.count       = cnt;
+    s_topo_diag.rssi        = s_rx_rssi;
+    s_topo_diag.snr         = s_rx_snr;
+    s_topo_diag.gap_ms      = s_rx_gap_ms;
     s_topo_diag.payload_len = (plen <= sizeof(s_topo_diag.payload))
                                   ? plen : (uint8_t)sizeof(s_topo_diag.payload);
     memcpy(s_topo_diag.payload, payload, s_topo_diag.payload_len);
@@ -3147,12 +3159,12 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     if (n > MESH_TOPO_MAX_NEIGH) {
         n = MESH_TOPO_MAX_NEIGH;
     }
-    if (n > (uint8_t)((plen - 2) / 2)) {
-        n = (uint8_t)((plen - 2) / 2);
+    if (n > (uint8_t)(plen - 2)) {
+        n = (uint8_t)(plen - 2);
     }
     for (uint8_t i = 0; i < n; i++) {
-        uint8_t a = (uint8_t)(payload[2 + i * 2] & MESH_ADDR_MASK);
-        uint8_t c = payload[3 + i * 2];
+        uint8_t a = (uint8_t)((payload[2 + i] >> 4) & MESH_ADDR_MASK);
+        uint8_t c = (uint8_t)(payload[2 + i] & 0x0F);
 
         /* Bounded by MESH_ROOT_ADDR, not MESH_FIRST_NONROOT_ADDR: that one is
          * the lowest *allocatable* address, which is the right bound for the
@@ -3381,8 +3393,8 @@ static void mesh_rx_alive(const mesh_header_t *h, const uint8_t *payload, uint8_
 
 /* Per-tick liveness check for the standby.  Two independent ways to declare the
  * active root dead:
- *   - the application-ACK probe: an uplink we probed got no downlink back to its
- *     origin within MESH_STANDBY_PROBE_MS -> a miss.  MESH_STANDBY_MISS_LIMIT
+ *   - the application-ACK probe: a rootward frame we probed got no nodeward
+ *     frame back to its origin within MESH_STANDBY_PROBE_MS -> a miss.  MESH_STANDBY_MISS_LIMIT
  *     misses in a row, spread over at least MESH_STANDBY_MIN_WINDOW_MS (so a
  *     reboot shorter than that window does not promote), is "dead".
  *   - the backstop: no frame from the root for MESH_STANDBY_BACKSTOP_MS (covers
@@ -3574,6 +3586,19 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
     s_rx_rssi = rssi;
     s_rx_snr  = snr;
 
+    /* Gap since the previous frame of any type (good or bad), cached for
+     * mesh_topo_diag_capture(): a malformed frame preceded by an unusually
+     * short gap is the signature of two receptions landing close enough
+     * together to suspect the continuous-RX buffer race rather than
+     * ordinary noise. */
+    {
+        static uint32_t s_prev_rx_ms;
+        uint32_t now_ms = millis();
+
+        s_rx_gap_ms = (s_prev_rx_ms == 0) ? 0 : (uint32_t)(now_ms - s_prev_rx_ms);
+        s_prev_rx_ms = now_ms;
+    }
+
     /* A frame that failed the PHY CRC reaches us for exactly one reason: so the
      * host can run its own Reed-Solomon ECC over a data payload the hardware
      * would otherwise have thrown away.  Nothing about such a frame is
@@ -3588,9 +3613,9 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
      * mis-addressed frame therefore costs the host one failed ECC attempt,
      * which is the whole point of forwarding it in the first place. */
     if (!crc_ok) {
-        bool for_us = (h.type == MESH_TYPE_DATA_UPLINK)
+        bool for_us = (h.type == MESH_TYPE_DATA_ROOTWARD)
                           ? mesh_at_root()  /* root delivers, standby mirrors */
-                          : (h.type == MESH_TYPE_DATA_DOWNLINK &&
+                          : (h.type == MESH_TYPE_DATA_NODEWARD &&
                              !mesh_is_standby() &&
                              h.dst == mesh_get_address());
 
@@ -3621,7 +3646,7 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
     }
 
     /* Root liveness bookkeeping: refresh the last-heard time for a node as
-     * long as it sends anything (beacon, uplink, claim or liveness aggregate);
+     * long as it sends anything (beacon, rootward frame, claim or liveness aggregate);
      * mesh_rx_alive additionally refreshes every bit of a child's aggregate. */
     if (mesh_is_root() && h.src >= MESH_FIRST_NONROOT_ADDR && h.src <= MESH_ADDR_MAX) {
         s_heard_ms[h.src] = millis();
@@ -3629,15 +3654,15 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
          * touched a relay, so its source is a direct child -- learn it the way a
          * relay does in mesh_note_relay(), instead of waiting up to
          * MESH_ALIVE_INTERVAL_MS for the next aggregate.  Otherwise the root's
-         * child table is empty after a restart, mesh_send_downlink arms a hop
-         * ACK no direct child ever sends, and every downlink goes out twice. */
+         * child table is empty after a restart, mesh_send_nodeward arms a hop
+         * ACK no direct child ever sends, and every nodeward frame goes out twice. */
         if (h.dst == mesh_get_address() && h.hops == MESH_DEFAULT_TTL &&
-            (h.type == MESH_TYPE_DATA_UPLINK || h.type == MESH_TYPE_ADDR_CLAIM ||
+            (h.type == MESH_TYPE_DATA_ROOTWARD || h.type == MESH_TYPE_ADDR_CLAIM ||
              h.type == MESH_TYPE_TOPOLOGY)) {
             s_child_heard_ms[h.src] = millis();
         }
     }
-    /* Standby root (M7): any frame from the root (beacon, downlink, ACK,
+    /* Standby root (M7): any frame from the root (beacon, nodeward frame, ACK,
      * table) refreshes the backstop heartbeat. */
     if (mesh_is_standby() && h.src == MESH_ROOT_ADDR) {
         s_root_alive_ms = millis();
@@ -3651,7 +3676,7 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
      * carried on, or -- when it has no next hop left to be carried to --
      * explicitly acked by whoever terminates it.  Both directions ack alike (see
      * mesh_wire_ack_key); a pending is matched on the origin it is keyed to, so
-     * an uplink's ACK can never clear a downlink's pending or vice versa. */
+     * a rootward frame's ACK can never clear a nodeward frame's pending or vice versa. */
     for (uint8_t slot = 0; slot < MESH_PEND_N; slot++) {
         mesh_pending_t *pend = &s_pending[slot];
         uint8_t ack_src, ack_seq;
@@ -3660,7 +3685,7 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
             mesh_wire_ack_key(&h, payload, plen, mesh_get_address(), &ack_src, &ack_seq) &&
             ack_src == pend->src && ack_seq == pend->seq) {
             pend->active = false;
-            /* An uplink ack proves our parent itself just forwarded for us --
+            /* A rootward-frame ack proves our parent itself just forwarded for us --
              * stronger liveness evidence than a beacon, and one beacons alone
              * can miss (they are unacknowledged, unlike this retried hop).
              * Refresh its staleness clock so a run of lost beacons on an
@@ -3722,8 +3747,8 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
     case MESH_TYPE_JOIN_REQ:      mesh_rx_join_req(&h, payload, plen);     break;
     case MESH_TYPE_ADDR_ASSIGN:   mesh_rx_addr_assign(&h, payload, plen);  break;
     case MESH_TYPE_ADDR_TABLE:    mesh_rx_addr_table(&h, payload, plen);   break;
-    case MESH_TYPE_DATA_UPLINK:   mesh_rx_data_uplink(&h, payload, plen);  break;
-    case MESH_TYPE_DATA_DOWNLINK: mesh_rx_data_downlink(&h, payload, plen);break;
+    case MESH_TYPE_DATA_ROOTWARD:   mesh_rx_data_rootward(&h, payload, plen);  break;
+    case MESH_TYPE_DATA_NODEWARD: mesh_rx_data_nodeward(&h, payload, plen);break;
     case MESH_TYPE_LINK_ACK:      /* cleared the pending above; nothing else */ break;
     case MESH_TYPE_ADDR_CLAIM:    mesh_rx_addr_claim(&h, payload, plen);   break;
     case MESH_TYPE_ADDR_ALIVE:    mesh_rx_alive(&h, payload, plen);        break;

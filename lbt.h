@@ -37,12 +37,12 @@
 #define LBT_ADAPT_STEP_DB         1
 #define LBT_BUSY_HIGH_PCT        50     /* deferred this often -> raise       */
 #define LBT_REXMIT_HIGH_PCT      25     /* retried this often -> maybe lower  */
-#define LBT_LINK_RSSI_MIN_DBM (-105)    /* downlink quality gate              */
+#define LBT_LINK_RSSI_MIN_DBM (-105)    /* receive link-quality gate           */
 #define LBT_LINK_SNR_MIN_DB      (-6)
 
 /* One adaptation step.  Pure, so the controller can be tested on the host.
  * `busy_pct` / `retx_pct` are percentages over the window, `link_good` is the
- * downlink quality gate.  Returns the next threshold, always clamped. */
+ * receive link-quality gate.  Returns the next threshold, always clamped. */
 static inline int16_t lbt_adapt_threshold(int16_t threshold, int16_t noise_floor,
                                           int16_t delta_min_db,
                                           int busy_pct, int retx_pct, bool link_good)
@@ -54,7 +54,7 @@ static inline int16_t lbt_adapt_threshold(int16_t threshold, int16_t noise_floor
         hi = lo;            /* site louder than the cap: keep the margin */
     }
     if (retx_pct >= LBT_REXMIT_HIGH_PCT && !link_good) {
-        /* Retries with a weak downlink point at link margin, not at LBT:
+        /* Retries with a weak receive link point at link margin, not at LBT:
          * moving the threshold either way makes it worse, so freeze. */
     } else if (busy_pct >= LBT_BUSY_HIGH_PCT && retx_pct < LBT_REXMIT_HIGH_PCT) {
         threshold = (int16_t)(threshold + LBT_ADAPT_STEP_DB);   /* fewer deferrals */

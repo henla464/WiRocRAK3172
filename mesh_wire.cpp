@@ -27,7 +27,7 @@ void mesh_wire_decode(const uint8_t in[MESH_HEADER_SIZE], mesh_header_t *h)
 bool mesh_wire_ack_key(const mesh_header_t *h, const uint8_t *payload, uint8_t plen,
                        uint8_t self_addr, uint8_t *ack_src, uint8_t *ack_seq)
 {
-    if (h->type == MESH_TYPE_DATA_UPLINK || h->type == MESH_TYPE_DATA_DOWNLINK) {
+    if (h->type == MESH_TYPE_DATA_ROOTWARD || h->type == MESH_TYPE_DATA_NODEWARD) {
         if (h->dst == self_addr) {
             return false;               /* our own copy, not the next hop's forward */
         }

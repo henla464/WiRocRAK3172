@@ -124,7 +124,7 @@ bool init_mesh_at(void)
 								(char *)"ACTIVEROOT", activeroot_handler,
 								RAK_ATCMD_PERM_READ | RAK_ATCMD_PERM_WRITE);
 	ok &= api.system.atMode.add((char *)"STANDBYROOT",
-								(char *)"Set this node as a passive standby root (listens, forwards uplinks to the host and takes over if the active root dies). Usage: ATC+STANDBYROOT=<0|1>",
+								(char *)"Set this node as a passive standby root (listens, forwards rootward frames to the host and takes over if the active root dies). Usage: ATC+STANDBYROOT=<0|1>",
 								(char *)"STANDBYROOT", standbyroot_handler,
 								RAK_ATCMD_PERM_READ | RAK_ATCMD_PERM_WRITE);
 	ok &= api.system.atMode.add((char *)"MESHSTATE",
@@ -140,7 +140,7 @@ bool init_mesh_at(void)
 								(char *)"MESHTOPODIAG", meshtopodiag_handler,
 								RAK_ATCMD_PERM_READ);
 	ok &= api.system.atMode.add((char *)"MESHACKDIAG",
-								(char *)"Read back why the last data-uplink auto-ACK was or was not sent. Usage: ATC+MESHACKDIAG=?",
+								(char *)"Read back why the last DATA_ROOTWARD auto-ACK was or was not sent. Usage: ATC+MESHACKDIAG=?",
 								(char *)"MESHACKDIAG", meshackdiag_handler,
 								RAK_ATCMD_PERM_READ);
 	ok &= api.system.atMode.add((char *)"MESHNODEDEVICEID",
@@ -323,7 +323,7 @@ int activeroot_handler(SERIAL_PORT port, char *cmd, stParam *param)
 
 /**
  * @brief Set this node as a passive standby root.  It transmits nothing: it
- *        mirrors the uplinks it overhears to its host (ATC+REC) and promotes
+ *        mirrors the rootward frames it overhears to its host (ATC+REC) and promotes
  *        itself to active root if the active root stops answering.
  *        Usage: ATC+STANDBYROOT=<0|1> / ATC+STANDBYROOT=?
  */
@@ -538,9 +538,13 @@ int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param)
  * @brief Read back the last topology frame that arrived malformed.
  *
  * Empty (just the command echo) when no bad frame has been captured since the
- * last read; otherwise `src:plen:count:<raw payload hex>`.  The payload is the
- * received bytes (parent | count | addr,cost,...), so the host can see whether
- * the length was inflated or the bytes clobbered.
+ * last read; otherwise `src:plen:count:rssi:snr:gap_ms:<raw payload hex>`. The
+ * payload is the received bytes (parent | count | {addr<<4|cost}...), so the
+ * host can see whether the length was inflated or the bytes clobbered.
+ * `rssi`/`snr` are this frame's own radio metrics and `gap_ms` is how long
+ * since the previous frame of any type arrived (0 = none seen yet since
+ * boot) -- together they tell weak-signal noise apart from two receptions
+ * landing close enough together to suspect the continuous-RX buffer race.
  */
 int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
 {
@@ -550,7 +554,8 @@ int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
 		atcmd_printf("%s=", cmd);
 		if (mesh_topo_diag_take(&d))
 		{
-			atcmd_printf("%d:%d:%d:", d.src, d.plen, d.count);
+			atcmd_printf("%d:%d:%d:%d:%d:%lu:", d.src, d.plen, d.count,
+						 d.rssi, d.snr, (unsigned long)d.gap_ms);
 			for (uint8_t i = 0; i < d.payload_len; i++)
 			{
 				atcmd_printf("%02X", d.payload[i]);
@@ -563,7 +568,7 @@ int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
 }
 
 /**
- * @brief Read back why the last data-uplink auto-ACK was or was not sent.
+ * @brief Read back why the last DATA_ROOTWARD auto-ACK was or was not sent.
  *
  * Empty when no ack attempt has been seen since the last read; otherwise
  * `<src>:<reason>` with reason 0 = ack sent, 1 = wiroc_ack_requested() false,
@@ -1275,7 +1280,7 @@ int config_handler_legacy(SERIAL_PORT port, char *cmd, stParam *param)
         set_useRuntimeConfigP2P(false);
         // A host that speaks the legacy ATC+P2P command is not mesh-aware, so
         // force mesh off.  Otherwise ATC+SEND/ATC+REC would keep taking the
-        // mesh path (uplink/downlink routing) instead of plain P2P.
+        // mesh path (rootward/nodeward routing) instead of plain P2P.
         mesh_set_enabled(false);
         mesh_config_save();
         api.lora.precv(65533);
@@ -1544,11 +1549,10 @@ static bool init_one_shot_timers(void)
  * to wrap to length 0 and go out as a header-only frame.
  *
  * lora_data is sized from this, so raising the cap cannot leave the buffer
- * behind.  Note the mesh payload limit is lower still (MESH_MAX_FRAME -
- * MESH_HEADER_SIZE = 61), and mesh_send_uplink()/mesh_send_downlink() enforce
- * that themselves -- a 62..64 byte payload is accepted here and then refused
- * by the mesh path. */
-#define WIROC_SEND_MAX_BYTES 64
+ * behind.  Set to the mesh path's own limit (MESH_MAX_FRAME - MESH_HEADER_SIZE)
+ * so the AT layer refuses anything the mesh path would refuse anyway, instead
+ * of accepting it and bouncing it one layer down. */
+#define WIROC_SEND_MAX_BYTES (MESH_MAX_FRAME - MESH_HEADER_SIZE)
 
 /**
  * @brief Send data in P2P mode with the provided payload
@@ -1612,13 +1616,13 @@ int send_handler(SERIAL_PORT port, char *cmd, stParam *param)
     {
         if (mesh_is_root() && destAddr >= MESH_FIRST_NONROOT_ADDR)
         {
-            // Root sending to a specific node: flooded downlink.
-            sentOK = mesh_send_downlink(destAddr, lora_data, (uint8_t)(datalen / 2), false);
+            // Root sending to a specific node: a nodeward frame.
+            sentOK = mesh_send_nodeward(destAddr, lora_data, (uint8_t)(datalen / 2), false);
         }
         else
         {
             // Toward the root (non-root), or to the root's own host.
-            sentOK = mesh_send_uplink(lora_data, (uint8_t)(datalen / 2));
+            sentOK = mesh_send_rootward(lora_data, (uint8_t)(datalen / 2));
         }
         if (!sentOK)
         {
@@ -1828,7 +1832,7 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
     digitalWrite(LED_BLUE_RECEIVE, LOW);
 
     // Feeds the LBT link-quality gate: only a frame that actually decoded
-    // tells us the downlink margin is good -- a CRC-failed frame now arrives
+    // tells us the receive margin is good -- a CRC-failed frame now arrives
     // with real RSSI/SNR of its own (see below), which is exactly the sample
     // this gate must not be fed.
     if (recv_data_pkg.Status == LORA_P2P_RXDONE) {
@@ -1836,7 +1840,7 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
     }
 
     // In mesh mode every on-air frame is a mesh frame: hand it to the mesh
-    // layer (validate, dedup, route, and deliver uplink payloads to the host).
+    // layer (validate, dedup, route, and deliver data payloads to the host).
     if (mesh_is_enabled())
     {
         /* RXDONE is a frame that passed the PHY CRC.  RXERROR is one that did

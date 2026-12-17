@@ -105,8 +105,11 @@ bool    mesh_config_save(void);
 
 /* --- M2 join / address assignment --------------------------------------- */
 #define MESH_JOIN_INTERVAL_MS   3000    /* initial JOIN_REQ period            */
-/* First plateau of the JOIN_REQ ramp (and the floor a routeless ADDR_CLAIM
- * backoff restarts from) -- both back off further, up to MESH_RECLAIM_MAX_MS,
+/* NOT the JOIN_REQ ramp's own plateau -- that ramp (s_join_interval_ms) climbs
+ * linearly from MESH_JOIN_INTERVAL_MS straight to MESH_RECLAIM_MAX_MS and
+ * never reads this constant.  This is the starting interval a *different*
+ * ramp restarts from instead: the routeless ADDR_CLAIM backoff
+ * (s_reclaim_interval_ms), which doubles from here up to MESH_RECLAIM_MAX_MS
  * rather than repeating forever at this rate. */
 #define MESH_JOIN_INTERVAL_MAX_MS 15000
 #define MESH_TABLE_INTERVAL_MS  300000  /* root ADDR_TABLE backstop period   */
@@ -125,12 +128,12 @@ bool    mesh_config_save(void);
  * probe reaction forever. */
 #define MESH_RECLAIM_MAX_MS     60000
 
-/* --- M3 tree / uplink --------------------------------------------------- */
+/* --- M3 tree / rootward routing ------------------------------------------ */
 #define MESH_BEACON_MAX_MS      90000   /* adaptive beacon back-off ceiling    */
 /* A *leaf* -- a joined node that no other node routes through -- is on nobody's
  * path, so it only needs to advertise itself as a *potential* parent: it beacons
  * at LEAF_MULT x the normal back-off.  A node counts as a *relay* while a child
- * has recently declared itself to it (a rootward unicast -- uplink / claim --
+ * has recently declared itself to it (a rootward unicast -- DATA_ROOTWARD / claim --
  * addressed to it, a liveness aggregate, or a known child's beacon), which is
  * the only signal that another node has selected it as its parent. */
 #define MESH_BEACON_LEAF_MULT   3       /* leaf beacon interval multiplier     */
@@ -148,11 +151,11 @@ bool    mesh_config_save(void);
  * reassign the same address.  Sized for a worst-case
  * MESH_DEFAULT_TTL-hop round trip with the per-hop MESH_LINK_RETRIES retry
  * -- generous headroom, not a derived bound; revisit if it ever proves too
- * short (a real downlink ack still misses its path) or too long (it visibly
+ * short (a real nodeward-frame ack still misses its path) or too long (it visibly
  * delays a genuine re-parent settling in). */
 #define MESH_DIRECT_CLAIM_HOLD_MS 15000
 #define MESH_NEIGHBOR_MAX       8       /* tracked neighbours per node        */
-#define MESH_DEFAULT_TTL        4       /* uplink hop limit (max 4)           */
+#define MESH_DEFAULT_TTL        4       /* mesh-wide hop limit (max 4)        */
 #define MESH_PARENT_HYSTERESIS  1       /* cost margin required to switch     */
 
 /* Join state of this node (UNASSIGNED / JOINING / JOINED). */
@@ -203,8 +206,8 @@ typedef struct {
     uint16_t rx_any;        /* frames decoded off the air                  */
     uint16_t rx_assign;     /* ADDR_ASSIGN frames decoded off the air       */
     uint16_t adopt;         /* ADDR_ASSIGN frames that assigned us an addr  */
-    uint16_t tx_host;       /* host uplinks handed to the radio             */
-    uint16_t rx_downlink;   /* DATA_DOWNLINK frames delivered to the host   */
+    uint16_t tx_host;       /* host rootward frames handed to the radio     */
+    uint16_t rx_downlink;   /* DATA_NODEWARD frames delivered to the host   */
     uint8_t  last_type;     /* wire type of the last decoded frame (0xFF none) */
 } mesh_counters_t;
 
@@ -212,9 +215,9 @@ void mesh_get_counters(mesh_counters_t *out);
 
 /* Enqueue a WiRoc payload toward the root (non-root) or to the local host
  * (root). Returns false when there is no route / the frame is too large. */
-bool    mesh_send_uplink(const uint8_t *payload, uint8_t len);
+bool    mesh_send_rootward(const uint8_t *payload, uint8_t len);
 
-/* --- M4 MAC / downlink -------------------------------------------------- */
+/* --- M4 MAC / link reliability ------------------------------------------- */
 #define MESH_LINK_RETRIES        1      /* retransmits before giving up       */
 
 /* Channel access: no CAD (a blocking CAD inside psend would blow the host's
@@ -241,7 +244,7 @@ bool    mesh_send_uplink(const uint8_t *payload, uint8_t len);
  * `skip_lbt` bypasses the listen-before-talk gate -- used only for the
  * auto-ACK, whose reply would otherwise be suppressed by the residual RSSI of
  * the frame it is answering. */
-bool    mesh_send_downlink(uint8_t dst, const uint8_t *payload, uint8_t len, bool skip_lbt);
+bool    mesh_send_nodeward(uint8_t dst, const uint8_t *payload, uint8_t len, bool skip_lbt);
 
 /* Derived per-hop ACK timeout (ms) for the current datarate: ~2x the airtime
  * of a maximum-length data frame. Reported by ATC+MESHSTATE. */
@@ -295,20 +298,27 @@ bool    mesh_topo_row(uint8_t index, mesh_topo_row_t *out);
  * in-payload neighbour count (`count`), or a link cost sits outside
  * 1..MESH_LINK_COST_WORST -- neither of which a well-behaved sender can
  * produce, so the length or bytes arrived corrupted.  `payload` holds the raw
- * received bytes (`payload_len` of them). */
+ * received bytes (`payload_len` of them).  `rssi`/`snr` are this frame's own
+ * radio metrics and `gap_ms` is how long since the previous frame of any
+ * type -- together they let the host tell weak-signal noise apart from two
+ * receptions landing close enough together to suspect the continuous-RX
+ * buffer race (0 = no previous frame seen yet since boot). */
 typedef struct {
-    uint8_t src;
-    uint8_t plen;
-    uint8_t count;
-    uint8_t payload[2 + 2 * MESH_TOPO_MAX_NEIGH];
-    uint8_t payload_len;
+    uint8_t  src;
+    uint8_t  plen;
+    uint8_t  count;
+    uint8_t  payload[2 + MESH_TOPO_MAX_NEIGH];
+    uint8_t  payload_len;
+    int16_t  rssi;
+    int8_t   snr;
+    uint32_t gap_ms;
 } mesh_topo_diag_t;
 
 /* Copy out the last captured bad topology frame and clear it.  Returns false
  * when none has been captured since the previous take. */
 bool mesh_topo_diag_take(mesh_topo_diag_t *out);
 
-/* Auto-ACK diagnostic: the last data-uplink ack attempt's punch origin and why
+/* Auto-ACK diagnostic: the last DATA_ROOTWARD ack attempt's punch origin and why
  * the ack was not sent (0 = ack sent, 1 = wiroc_ack_requested() false,
  * 2 = dst < 2, 3 = LBT busy, 4 = psend refused).  Clears on take; returns
  * false when no ack attempt has been seen since the previous take. */
@@ -320,28 +330,29 @@ bool mesh_ack_diag_take(uint8_t *src, uint8_t *reason);
  * transmit path funnels through a single silence gate -- but otherwise mirrors
  * the root: it absorbs the rootward control frames that reach the root on
  * their final hop (ADDR_ASSIGN / ADDR_CLAIM / ADDR_ALIVE / TOPOLOGY) to shadow
- * the root's address <-> device-id map and topology, and it mirrors the uplink
+ * the root's address <-> device-id map and topology, and it mirrors the rootward
  * payloads it overhears to its host (ATC+REC) exactly as the root delivers the
- * uplinks it receives.  If the root stops answering it promotes itself to
+ * rootward frames it receives.  If the root stops answering it promotes itself to
  * root (address 1, fresh boot epoch), after which the nodes re-claim and
  * rebuild the tree.
  *
- * Liveness is probed on the application-layer ACK only.  After overhearing an
- * uplink the standby expects a DATA_DOWNLINK addressed back to that uplink's
- * origin within MESH_STANDBY_PROBE_MS; a LINK_ACK does not count (a direct child
- * of the root gets none), so this also catches a root whose host has hung
- * while its radio still beacons.  Only uplinks heard at >= MESH_STANDBY_MIN_SNR
- * are probed, one probe is in flight at a time (so a node's two quick uplinks are
- * not two independent trials), and the misses must span MESH_STANDBY_MIN_WINDOW_MS
+ * Liveness is probed on the application-layer ACK only.  After overhearing a
+ * rootward frame the standby expects a DATA_NODEWARD addressed back to that
+ * rootward frame's origin within MESH_STANDBY_PROBE_MS; a LINK_ACK does not
+ * count (a direct child of the root gets none), so this also catches a root
+ * whose host has hung while its radio still beacons.  Only rootward frames
+ * heard at >= MESH_STANDBY_MIN_SNR are probed, one probe is in flight at a
+ * time (so a node's two quick rootward frames are not two independent
+ * trials), and the misses must span MESH_STANDBY_MIN_WINDOW_MS
  * (longer than a normal reboot) before the takeover fires.  Any frame from the
  * root refreshes the backstop; MESH_STANDBY_BACKSTOP_MS of silence also
  * promotes (this covers an idle network and a standby booting into a dead one). */
-#define MESH_STANDBY_PROBE_MS        5000    /* wait for the app ACK after an uplink */
-#define MESH_STANDBY_MISS_LIMIT      2       /* consecutive unacked uplinks -> dead  */
+#define MESH_STANDBY_PROBE_MS        5000    /* wait for the app ACK after a rootward frame */
+#define MESH_STANDBY_MISS_LIMIT      2       /* consecutive unacked rootward frames -> dead */
 #define MESH_STANDBY_MIN_WINDOW_MS   70000   /* misses must span at least this long  */
 #define MESH_STANDBY_BACKSTOP_MS     270000  /* no root frame -> dead (3x beacon)  */
-#define MESH_STANDBY_MIN_SNR         (-6)    /* only probe uplinks heard at least this
-                                              * well (dB) */
+#define MESH_STANDBY_MIN_SNR         (-6)    /* only probe rootward frames heard at
+                                              * least this well (dB) */
 
 /* --- M8 root conflict (lowest device id wins) ------------------------- */
 /* A root that (re)boots does not serve immediately: it broadcasts a
@@ -368,7 +379,7 @@ uint16_t mesh_get_epoch(void);
  * by the caller).  Safe to call from the SUBGHZ interrupt, and that is the
  * point: it only copies the frame into a short queue and schedules the drain,
  * so all of the actual parsing -- M1 validate + dedup, M2 join/assign/table,
- * M3 beacon + uplink, M4 downlink + implicit link-ACK retries, M5 epoch/claim
+ * M3 beacon + rootward routing, M4 link reliability + implicit link-ACK retries, M5 epoch/claim
  * recovery -- happens afterwards in timer (main-loop) context, where the rest
  * of the mesh already runs.  That is what keeps the module's state single
  * threaded; see the comment on mesh_rx_post() in the implementation.

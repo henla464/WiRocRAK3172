@@ -42,8 +42,8 @@ typedef enum {
     MESH_TYPE_JOIN_REQ,
     MESH_TYPE_ADDR_ASSIGN,
     MESH_TYPE_ADDR_TABLE,
-    MESH_TYPE_DATA_UPLINK,
-    MESH_TYPE_DATA_DOWNLINK,
+    MESH_TYPE_DATA_ROOTWARD,
+    MESH_TYPE_DATA_NODEWARD,
     MESH_TYPE_LINK_ACK,
     MESH_TYPE_ADDR_CLAIM,       /* rootward: { devid, parent }, bind addr<->devid */
     MESH_TYPE_ADDR_ALIVE,       /* single hop: { subtree_bitmap }, liveness      */

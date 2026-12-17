@@ -34,12 +34,12 @@ int main()
                 (unsigned)MESH_TYPE_COUNT * 16u * 16u * 16u * 8u * 32u);
 
     /* --- Known bit vector (guards the exact bit layout) --- */
-    mesh_header_t h { MESH_TYPE_DATA_UPLINK, 7,
+    mesh_header_t h { MESH_TYPE_DATA_ROOTWARD, 7,
                       5, 1, 2, 3 };
     uint8_t b[MESH_HEADER_SIZE];
     mesh_wire_encode(b, &h);
     /* byte0 carries type in the high nibble and last_hop in the low one. */
-    assert(b[0] == ((MESH_TYPE_DATA_UPLINK << 4) | 7) &&
+    assert(b[0] == ((MESH_TYPE_DATA_ROOTWARD << 4) | 7) &&
            b[1] == 0x51 && b[2] == 0x43);
     std::printf("known vector: OK (%02X %02X %02X)\n", b[0], b[1], b[2]);
 
@@ -49,26 +49,26 @@ int main()
         uint8_t pl[1] = { 0 };
         mesh_header_t f;
 
-        /* A relay at 3 holding an in-flight uplink from origin 5 clears it when
-         * it hears the next hop carry the frame on -- same origin, addressed
-         * onward (to 2), not back to us. */
-        f = mesh_header_t{ MESH_TYPE_DATA_UPLINK, 0, 5, 2, 2, 11 };
+        /* A relay at 3 holding an in-flight rootward frame from origin 5 clears
+         * it when it hears the next hop carry the frame on -- same origin,
+         * addressed onward (to 2), not back to us. */
+        f = mesh_header_t{ MESH_TYPE_DATA_ROOTWARD, 0, 5, 2, 2, 11 };
         assert(mesh_wire_ack_key(&f, pl, 1, 3, &ack_src, &ack_seq) &&
                ack_src == 5 && ack_seq == 11);
 
-        /* Our own copy of that uplink (addressed to us) confirms nothing. */
+        /* Our own copy of that rootward frame (addressed to us) confirms nothing. */
         f.dst = 3;
         assert(!mesh_wire_ack_key(&f, pl, 1, 3, &ack_src, &ack_seq));
 
-        /* A downlink is acked the same way, and its origin is the root (1),
+        /* A nodeward frame is acked the same way, and its origin is the root (1),
          * never a non-root node -- so the two directions cannot clear each other. */
-        f = mesh_header_t{ MESH_TYPE_DATA_DOWNLINK, 0, 1, 9, 3, 4 };
+        f = mesh_header_t{ MESH_TYPE_DATA_NODEWARD, 0, 1, 9, 3, 4 };
         assert(mesh_wire_ack_key(&f, pl, 1, 7, &ack_src, &ack_seq) &&
                ack_src == 1 && ack_seq == 4);
 
         /* A LINK_ACK acks the origin named in its header dst, read from its
-         * payload byte -- and counts even when we are the one addressed (an
-         * uplink origin hears the root's ACK for its own frame directly). */
+         * payload byte -- and counts even when we are the one addressed (a
+         * rootward frame's origin hears the root's ACK for its own frame directly). */
         f = mesh_header_t{ MESH_TYPE_LINK_ACK, 0, 1, 2, 0, 0 };
         pl[0] = 19;
         assert(mesh_wire_ack_key(&f, pl, 1, 2, &ack_src, &ack_seq) &&
