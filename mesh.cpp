@@ -231,6 +231,8 @@ typedef struct {
     uint8_t  len;
     uint8_t  src;                   /* origin address of the awaited frame    */
     uint8_t  seq;                   /* seq of the awaited frame               */
+    uint8_t  next_hop;              /* neighbour this hop is unicast to, for
+                                      * the LBT link-quality sample on retry   */
     uint8_t  retries;
     uint32_t next_ms;
 } mesh_pending_t;
@@ -2269,37 +2271,51 @@ static void mesh_rx_beacon(const mesh_header_t *h, const uint8_t *payload, uint8
 /* --- M4: implicit link ACK + bounded retries ---------------------------- */
 
 /* Remember a unicast frame so the timer can retransmit it if the next hop
- * does not visibly forward it (implicit ACK) within the timeout. */
+ * does not visibly forward it (implicit ACK) within the timeout.  `next_hop`
+ * is the neighbour this copy is actually addressed to over the air (our
+ * parent for a rootward frame, the covering child for a nodeward one) -- kept
+ * so a retry can sample that specific neighbour's link quality for LBT,
+ * rather than whichever frame happened to be overheard last. */
 static void mesh_set_pending(uint8_t slot, const uint8_t *frame, uint8_t len,
-                             uint8_t src, uint8_t seq)
+                             uint8_t src, uint8_t seq, uint8_t next_hop)
 {
     mesh_pending_t *p = &s_pending[slot];
 
     memcpy(p->frame, frame, len);
-    p->len     = len;
-    p->src     = src;
-    p->seq     = seq;
-    p->retries = 0;
-    p->active  = true;
-    p->next_ms = millis() + mesh_link_ack_timeout_for(len);
+    p->len      = len;
+    p->src      = src;
+    p->seq      = seq;
+    p->next_hop = next_hop;
+    p->retries  = 0;
+    p->active   = true;
+    p->next_ms  = millis() + mesh_link_ack_timeout_for(len);
 }
 
 static void mesh_pending_tick(uint32_t now)
 {
     for (uint8_t slot = 0; slot < MESH_PEND_N; slot++) {
         mesh_pending_t *p = &s_pending[slot];
+        const mesh_route_neighbor_t *n;
+        bool have_quality;
 
         if (!p->active || (int32_t)(now - p->next_ms) < 0) {
             continue;
         }
+        /* An ACK timeout is evidence against *this* neighbour's link, not
+         * against whichever frame the radio last happened to overhear -- see
+         * lbt_adapt_threshold()'s link_good parameter. */
+        n = mesh_neighbor_find(p->next_hop);
+        have_quality = (n != NULL);
         if (p->retries >= MESH_LINK_RETRIES) {
             p->active = false;          /* give up; the app-layer ACK covers it */
-            lbt_note_retx();
+            lbt_note_retx(have_quality, have_quality ? n->rssi : 0,
+                          have_quality ? (int8_t)(n->snr_x10 / 10) : 0);
             continue;
         }
         mesh_send_frame(p->frame, p->len);
         p->retries++;
-        lbt_note_retx();                /* a MAC retry is an ACK timeout */
+        lbt_note_retx(have_quality, have_quality ? n->rssi : 0,
+                      have_quality ? (int8_t)(n->snr_x10 / 10) : 0);
         p->next_ms = now + mesh_link_ack_timeout_for(p->len);
     }
 }
@@ -2341,7 +2357,8 @@ bool mesh_send_rootward(const uint8_t *payload, uint8_t len)
      * Its single hop is instead confirmed by the application-layer ACK, so it
      * arms nothing here and the mesh MAC does not retransmit. */
     if (s_route.parent_addr != MESH_ROOT_ADDR) {
-        mesh_set_pending(MESH_PEND_UP, frame, flen, mesh_get_address(), seq);
+        mesh_set_pending(MESH_PEND_UP, frame, flen, mesh_get_address(), seq,
+                         s_route.parent_addr);
     }
     return true;
 }
@@ -2495,7 +2512,8 @@ static void mesh_rx_data_rootward(const mesh_header_t *h, const uint8_t *payload
                             payload, plen);
     if (mesh_send_frame(frame, flen)) {
         /* Wait for our parent to forward it (implicit ACK); retry otherwise. */
-        mesh_set_pending(MESH_PEND_UP, frame, flen, h->src, h->seq);
+        mesh_set_pending(MESH_PEND_UP, frame, flen, h->src, h->seq,
+                         s_route.parent_addr);
     }
 }
 
@@ -2577,8 +2595,13 @@ bool mesh_send_nodeward(uint8_t dst, const uint8_t *payload, uint8_t len, bool s
      * end, and the target sends no LINK_ACK for it (see mesh_rx_data_nodeward);
      * arming here would only spend MESH_LINK_RETRIES retransmissions that
      * nothing can confirm. */
-    if (mesh_child_for(dst) != dst) {
-        mesh_set_pending(MESH_PEND_DOWN, frame, flen, mesh_get_address(), seq);
+    {
+        uint8_t child = mesh_child_for(dst);
+
+        if (child != dst) {
+            mesh_set_pending(MESH_PEND_DOWN, frame, flen, mesh_get_address(),
+                             seq, child);
+        }
     }
     return true;
 }
@@ -2685,13 +2708,18 @@ static void mesh_rx_data_nodeward(const mesh_header_t *h, const uint8_t *payload
                               s_pending[MESH_PEND_UP].seq);
         s_pending[MESH_PEND_UP].active = false;
     }
-    if (mesh_child_for(h->dst) != MESH_ADDR_NONE &&
-        mesh_relay_frame(h, payload, plen, frame, &flen)) {
-        mesh_mark_seen(h->type, h->src, h->dst, h->seq, payload);
-        if (mesh_send_frame(frame, flen)) {
-            /* Wait for the next hop to carry it on (implicit ACK) -- or, when
-             * the next hop *is* the target, for the target's LINK_ACK. */
-            mesh_set_pending(MESH_PEND_DOWN, frame, flen, h->src, h->seq);
+    {
+        uint8_t child = mesh_child_for(h->dst);
+
+        if (child != MESH_ADDR_NONE &&
+            mesh_relay_frame(h, payload, plen, frame, &flen)) {
+            mesh_mark_seen(h->type, h->src, h->dst, h->seq, payload);
+            if (mesh_send_frame(frame, flen)) {
+                /* Wait for the next hop to carry it on (implicit ACK) -- or,
+                 * when the next hop *is* the target, for the target's LINK_ACK. */
+                mesh_set_pending(MESH_PEND_DOWN, frame, flen, h->src, h->seq,
+                                 child);
+            }
         }
     }
 }

@@ -11,6 +11,12 @@
  *  LBT_ADAPT_WINDOW decisions, from the busy rate and the retransmission rate
  *  (lbt_adapt_threshold()).  ATC+LBT=<dBm> pins the threshold; ATC+LBT=0 and
  *  every ATC+P2P / ATC+P2PM return to adaptive.
+ *
+ *  The noise floor itself keeps refreshing after boot too, from the same
+ *  clear-channel RSSI reads lbt_channel_busy() already takes (see
+ *  s_noise_samples in lbt.cpp), so a site that gets quieter or noisier while
+ *  the device stays powered is not stuck with its boot-time reading for the
+ *  rest of the session.
  */
 
 #ifndef INC_LBT_H_
@@ -18,13 +24,20 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdlib.h>             /* qsort(), for lbt_trimmed_mean() */
 
 /* --- Tuning ------------------------------------------------------------- *
  * Distinct per deployment, so they are macros rather than persisted config. */
-#define LBT_NOISE_SAMPLES        32     /* boot samples for the noise floor   */
+#define LBT_NOISE_SAMPLES        32     /* samples per noise-floor estimate,
+                                          * boot and the running refresh alike */
 #define LBT_NOISE_TRIM_PCT       25     /* discard the loudest N% of samples  */
-#define LBT_NOISE_SAMPLE_MS       5     /* spacing between boot samples       */
-#define LBT_NOISE_SETTLE_MS     200     /* RX settle time before sampling     */
+/* Spread over ~2 s (not a tight burst) so a single frame's airtime -- which
+ * at this datarate can run past 100 ms -- cannot read as "quiet" in every
+ * sample taken during it: a tight 5 ms spacing could fit all 32 samples
+ * inside one such frame, leaving nothing for the trim step to discard as a
+ * minority outlier. */
+#define LBT_NOISE_SAMPLE_MS      (2000 / LBT_NOISE_SAMPLES)   /* boot samples only */
+#define LBT_NOISE_SETTLE_MS     200     /* RX settle time before boot sampling */
 
 #define LBT_CHECK_SAMPLES         3     /* RSSI reads averaged per decision   */
 #define LBT_DELTA_START_DB        8     /* initial margin over the noise      */
@@ -37,8 +50,49 @@
 #define LBT_ADAPT_STEP_DB         1
 #define LBT_BUSY_HIGH_PCT        50     /* deferred this often -> raise       */
 #define LBT_REXMIT_HIGH_PCT      25     /* retried this often -> maybe lower  */
+/* retx_pct is retries per frame actually sent, not per decision: a deferred
+ * decision never produces a retry, so counting it would dilute retx_pct
+ * exactly when busy_pct is high -- the one case the raise rule most needs
+ * retx_pct to still mean something.  Below this many sent frames the ratio
+ * is too noisy to trust (one stray retry would swing it wildly), so the
+ * window holds open past LBT_ADAPT_WINDOW decisions until enough have
+ * actually gone out. */
+#define LBT_RETX_MIN_SENT         8
 #define LBT_LINK_RSSI_MIN_DBM (-105)    /* receive link-quality gate           */
 #define LBT_LINK_SNR_MIN_DB      (-6)
+#define LBT_NOISE_FALLBACK_DBM (-100)    /* used only if a measurement yields
+                                          * no usable sample at all            */
+
+static inline int lbt_cmp_i16(const void *a, const void *b)
+{
+    return (*(const int16_t *)a > *(const int16_t *)b) -
+           (*(const int16_t *)a < *(const int16_t *)b);
+}
+
+/* Trimmed mean of the quietest (100 - LBT_NOISE_TRIM_PCT)% of `used` samples
+ * (sorted in place). Dropping the loudest samples rejects a transient
+ * interferer or an actual packet that slipped into the population; `used`
+ * being 0 (nothing usable) falls back to a fixed estimate rather than
+ * dividing by zero. Pure, so it can be tested on the host; shared by the
+ * one-shot boot measurement and the running refresh in lbt.cpp. */
+static inline int16_t lbt_trimmed_mean(int16_t *samples, uint8_t used)
+{
+    uint8_t keep;
+    int32_t sum = 0;
+
+    if (used == 0) {
+        return LBT_NOISE_FALLBACK_DBM;
+    }
+    qsort(samples, used, sizeof(samples[0]), lbt_cmp_i16);
+    keep = (uint8_t)(used - (uint16_t)used * LBT_NOISE_TRIM_PCT / 100);
+    if (keep == 0) {
+        keep = 1;
+    }
+    for (uint8_t i = 0; i < keep; i++) {
+        sum += samples[i];
+    }
+    return (int16_t)(sum / keep);
+}
 
 /* One adaptation step.  Pure, so the controller can be tested on the host.
  * `busy_pct` / `retx_pct` are percentages over the window, `link_good` is the
@@ -79,7 +133,7 @@ void    lbt_set_rssi_limit(int16_t limit_dbm);
 int16_t lbt_get_rssi_limit(void);       /* the pin; 0 = adaptive  */
 
 int16_t lbt_get_threshold(void);        /* effective threshold, dBm */
-int16_t lbt_get_noise_floor(void);      /* boot estimate, dBm       */
+int16_t lbt_get_noise_floor(void);      /* current estimate, dBm    */
 
 /* Closest the threshold may come to the noise floor, in dB (default 3). */
 void    lbt_set_delta_min(int16_t delta_min_db);   /* persists */
@@ -91,9 +145,14 @@ bool    lbt_channel_busy(void);
 /* Current instantaneous RSSI (dBm), for calibrating / diagnostics. */
 int8_t  lbt_get_rssi(void);
 
-/* Adaptation inputs: the last received frame's quality, and one call per MAC
- * retransmission / ACK timeout. */
-void    lbt_note_rx(int16_t rssi, int8_t snr);
-void    lbt_note_retx(void);
+/* Adaptation input: one call per MAC retransmission / ACK timeout.
+ * `have_quality`/`rssi`/`snr` are the smoothed link quality of the specific
+ * neighbour that hop was addressed to (mesh.cpp's per-neighbour table),
+ * not of whatever frame the radio last happened to overhear -- a timeout is
+ * evidence against that one link, so that is the link the quality gate
+ * (link_good in lbt_adapt_threshold()) must judge. `have_quality` false means
+ * no tracked neighbour was found (e.g. it aged out): the gate then reads as
+ * "unknown", the same as "not good". */
+void    lbt_note_retx(bool have_quality, int16_t rssi, int8_t snr);
 
 #endif /* INC_LBT_H_ */

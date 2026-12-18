@@ -9,9 +9,6 @@
 #define LBT_FLASH_MAGIC    0x5A
 #define LBT_FLASH_VERSION  0x02
 
-/* Only used when the boot sampling yields nothing usable. */
-#define LBT_NOISE_FALLBACK_DBM  (-100)
-
 struct __attribute__((packed)) lbt_flash_config_t {
     uint8_t magic;
     uint8_t version;
@@ -21,32 +18,43 @@ struct __attribute__((packed)) lbt_flash_config_t {
 
 static int8_t  s_pin;           /* dBm; 0 = adaptive */
 static int16_t s_delta_min;     /* dB above the noise floor, at minimum */
-static int16_t s_noise;         /* boot noise-floor estimate, dBm */
+static int16_t s_noise;         /* noise-floor estimate, dBm (boot, then refreshed) */
 static int16_t s_threshold;     /* adaptive threshold, dBm */
 
 static uint16_t s_decisions;    /* LBT decisions in the current window */
 static uint16_t s_busy_count;
 static uint16_t s_retx_count;
 
-static int16_t s_rx_rssi;       /* last received frame, for the quality gate */
-static int8_t  s_rx_snr;
-static bool    s_rx_valid;
+/* Quality of the neighbour involved in the most recent ACK timeout, for the
+ * link_good gate -- not the last frame overheard from anyone, see
+ * lbt_note_retx(). */
+static int16_t s_retx_rssi;
+static int8_t  s_retx_snr;
+static bool    s_retx_valid;
 
-static int cmp_i16(const void *a, const void *b)
-{
-    return (*(const int16_t *)a > *(const int16_t *)b) -
-           (*(const int16_t *)a < *(const int16_t *)b);
-}
+/* Running noise-floor refresh.  The boot measurement is a one-off: it never
+ * learns that a site has gotten quieter or noisier since, and a reconfig
+ * (ATC+P2P, ATC+LBT=0) only re-clamps the existing estimate, it does not
+ * re-measure it.  Rather than block the radio for a dedicated re-measurement,
+ * every lbt_channel_busy() call that finds the channel clear donates its
+ * already-computed RSSI sample here for free; a busy reading is excluded
+ * because it is signal/interference, not ambient floor, and folding it in
+ * would bias the floor upward exactly when busy_pct is already high. Once
+ * LBT_NOISE_SAMPLES clear samples have accumulated, lbt_channel_busy()
+ * recomputes the floor the same way boot does and re-clamps (not resets)
+ * the current threshold into the refreshed bounds, so whatever the adaptive
+ * step has already learned survives the refresh. */
+static int16_t s_noise_samples[LBT_NOISE_SAMPLES];
+static uint8_t s_noise_sample_count;
 
-/* Trimmed mean of the quietest (100 - LBT_NOISE_TRIM_PCT)% of the samples.
- * Dropping the loudest samples rejects transient interferers; dropping the
- * -128 reads rejects "no measurement" from a radio that was not listening. */
+/* One-shot measurement at boot: the radio has just gone into RX, so there is
+ * no backlog of ambient samples yet and a dedicated blocking pass is the only
+ * option. Dropping -128 reads rejects "no measurement" from a radio that was
+ * not listening. */
 static int16_t lbt_estimate_noise_floor(void)
 {
     int16_t samples[LBT_NOISE_SAMPLES];
     uint8_t used = 0;
-    uint8_t keep;
-    int32_t sum = 0;
 
     delay(LBT_NOISE_SETTLE_MS);
 
@@ -57,19 +65,7 @@ static int16_t lbt_estimate_noise_floor(void)
         }
         delay(LBT_NOISE_SAMPLE_MS);
     }
-    if (used == 0) {
-        return LBT_NOISE_FALLBACK_DBM;
-    }
-
-    qsort(samples, used, sizeof(samples[0]), cmp_i16);
-    keep = (uint8_t)(used - (uint16_t)used * LBT_NOISE_TRIM_PCT / 100);
-    if (keep == 0) {
-        keep = 1;
-    }
-    for (uint8_t i = 0; i < keep; i++) {
-        sum += samples[i];
-    }
-    return (int16_t)(sum / keep);
+    return lbt_trimmed_mean(samples, used);
 }
 
 static void lbt_reset_window(void)
@@ -111,7 +107,7 @@ void lbt_init(void)
     }
 
     s_noise = lbt_estimate_noise_floor();
-    s_rx_valid = false;
+    s_retx_valid = false;
     lbt_reset_window();
 }
 
@@ -179,18 +175,30 @@ static int16_t lbt_sample_rssi(void)
 
 static void lbt_adapt(void)
 {
-    bool link_good;
-    int busy_pct;
-    int retx_pct;
+    bool     link_good;
+    int      busy_pct;
+    int      retx_pct;
+    uint16_t sent;
 
     if (s_decisions < LBT_ADAPT_WINDOW) {
         return;
     }
+    /* retx_pct is retries per frame actually SENT, not per decision -- a
+     * deferred decision could never have produced a retry, so dividing by
+     * s_decisions would dilute it exactly when busy_pct is high (see
+     * LBT_RETX_MIN_SENT).  Too few sends yet to trust the ratio: hold the
+     * window open past LBT_ADAPT_WINDOW decisions rather than adapt on a
+     * noisy sample -- busy_pct keeps accumulating too, which only makes it
+     * more stable. */
+    sent = (uint16_t)(s_decisions - s_busy_count);
+    if (sent < LBT_RETX_MIN_SENT) {
+        return;
+    }
     busy_pct  = (int)((uint32_t)s_busy_count * 100 / s_decisions);
-    retx_pct  = (int)((uint32_t)s_retx_count * 100 / s_decisions);
-    link_good = s_rx_valid &&
-                s_rx_rssi >= LBT_LINK_RSSI_MIN_DBM &&
-                s_rx_snr  >= LBT_LINK_SNR_MIN_DB;
+    retx_pct  = (int)((uint32_t)s_retx_count * 100 / sent);
+    link_good = s_retx_valid &&
+                s_retx_rssi >= LBT_LINK_RSSI_MIN_DBM &&
+                s_retx_snr  >= LBT_LINK_SNR_MIN_DB;
 
     s_threshold  = lbt_adapt_threshold(s_threshold, s_noise, s_delta_min,
                                        busy_pct, retx_pct, link_good);
@@ -201,7 +209,8 @@ static void lbt_adapt(void)
 
 bool lbt_channel_busy(void)
 {
-    bool busy = lbt_sample_rssi() > lbt_get_threshold();
+    int16_t rssi = lbt_sample_rssi();
+    bool    busy = rssi > lbt_get_threshold();
 
     if (s_pin == 0) {
         /* A pinned threshold is a calibration, not a control loop: keep the
@@ -209,21 +218,29 @@ bool lbt_channel_busy(void)
         s_decisions++;
         if (busy) {
             s_busy_count++;
+        } else if (s_noise_sample_count < LBT_NOISE_SAMPLES) {
+            s_noise_samples[s_noise_sample_count++] = rssi;
+            if (s_noise_sample_count == LBT_NOISE_SAMPLES) {
+                s_noise = lbt_trimmed_mean(s_noise_samples, LBT_NOISE_SAMPLES);
+                /* Re-clamp the threshold the adaptive step has already
+                 * converged to, rather than resetting it -- see
+                 * lbt_reset_window(), which starts fresh and is not what we
+                 * want on a routine refresh. */
+                s_threshold = lbt_adapt_threshold(s_threshold, s_noise,
+                                                  s_delta_min, 0, 0, true);
+                s_noise_sample_count = 0;
+            }
         }
         lbt_adapt();
     }
     return busy;
 }
 
-void lbt_note_rx(int16_t rssi, int8_t snr)
+void lbt_note_retx(bool have_quality, int16_t rssi, int8_t snr)
 {
-    s_rx_rssi  = rssi;
-    s_rx_snr   = snr;
-    s_rx_valid = true;
-}
-
-void lbt_note_retx(void)
-{
+    s_retx_valid = have_quality;
+    s_retx_rssi  = rssi;
+    s_retx_snr   = snr;
     if (s_retx_count < 0xFFFF) {
         s_retx_count++;
     }

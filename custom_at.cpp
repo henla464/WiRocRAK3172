@@ -1831,14 +1831,6 @@ void receive_cb(rui_lora_p2p_recv_t recv_data_pkg) {
 
     digitalWrite(LED_BLUE_RECEIVE, LOW);
 
-    // Feeds the LBT link-quality gate: only a frame that actually decoded
-    // tells us the receive margin is good -- a CRC-failed frame now arrives
-    // with real RSSI/SNR of its own (see below), which is exactly the sample
-    // this gate must not be fed.
-    if (recv_data_pkg.Status == LORA_P2P_RXDONE) {
-        lbt_note_rx(recv_data_pkg.Rssi, recv_data_pkg.Snr);
-    }
-
     // In mesh mode every on-air frame is a mesh frame: hand it to the mesh
     // layer (validate, dedup, route, and deliver data payloads to the host).
     if (mesh_is_enabled())

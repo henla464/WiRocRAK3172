@@ -89,7 +89,8 @@ void setup() {
 	api.lora.precv(65533);
 
     // Listen before talk: loads the pin and estimates the noise floor, so it
-    // needs the radio already listening.  Blocks for about 360 ms.
+    // needs the radio already listening.  Blocks for about 2.2 s (spread out
+    // so one frame's airtime cannot read as "quiet" in every sample).
     lbt_init();
 
     pinMode(LED_RED_TRANSMIT, OUTPUT);

@@ -366,7 +366,7 @@ header is **not** repeated in the payload (header-field reuse).
 | 3 | `ADDR_TABLE` | 5 | flooded (relayed by relay nodes only) | `occupied_bitmap[2]` (16-bit; the root-node bit is always set) | The root node floods its occupied-address bitmap whenever the table **changes** (debounced) and as a slow periodic backstop, so nodes can reconcile. A node that sees its own bit clear for `MESH_TABLE_MISS_LIMIT` intervals relinquishes its address and re-joins. A leaf node does not relay it (see "Flood relay"). |
 | 4 | `DATA_ROOTWARD` | 3 + N | unicast hop-by-hop (`src` = origin, `dst` = parent) | WiRoc payload (N bytes) | A WiRoc payload travelling toward the root node. Each relay node dedups `(type,src,dst,seq)`, decrements the TTL and forwards to its parent. |
 | 5 | `DATA_NODEWARD` | 3 + N | steered hop-by-hop down the tree (`dst` = target) | WiRoc payload (N bytes) | A WiRoc payload from the root node to one specific node. The target delivers it to its host; any other node re-broadcasts it one hop further **only when one of its children's subtree bitmaps covers the target**, so the frame follows the single branch that leads to the target (`depth(target)` transmissions) instead of flooding the tree. Each hop of that path is retried on its own (`MESH_LINK_RETRIES` times): a relay node clears its pending by overhearing the next hop carry the frame on, and the target -- which has no next hop -- answers with a `LINK_ACK` of its own (see *MAC / link reliability*). |
-| 6 | `LINK_ACK` | 4 | single hop, never relayed (`dst` = the acked origin, used as the match key) | `acked_seq[1]`; **acked origin in header `dst`** | Explicit per-hop ACK, emitted only by the **target** of a `DATA_NODEWARD`, since that node has no next hop whose forward it could overhear. (The root no longer LINK_ACKs a rootward frame it terminates: the relay's rootward pending is instead retired by the application-layer ACK.) It names the origin of the frame it acks in the header `dst` -- which is what the origin's pending is keyed to. It is skipped for a frame that crossed no relay (**a direct child of the root node**, the only frame that arrives at the full TTL): that single hop is confirmed by the application-layer ACK instead. Relay nodes use the implicit ACK. |
+| 6 | `LINK_ACK` | 4 | single hop, never relayed (`dst` = the acked origin, used as the match key) | `acked_seq[1]`; **acked origin in header `dst`** | Explicit per-hop ACK, emitted only by the **target** of a `DATA_NODEWARD`, since that node has no next hop whose forward it could overhear. (The root never LINK_ACKs a rootward frame it terminates: the relay's rootward pending is instead retired by the application-layer ACK.) It names the origin of the frame it acks in the header `dst` -- which is what the origin's pending is keyed to. It is skipped for a frame that crossed no relay (**a direct child of the root node**, the only frame that arrives at the full TTL): that single hop is confirmed by the application-layer ACK instead. Relay nodes use the implicit ACK. |
 | 7 | `ADDR_CLAIM` | 10 | rootward unicast (flood fallback) | `devid[6]\|parent[1]`; **own address already in header `src`** | A node (re)announces its flash-stored address and binds it to its node device id, so a restarted root node can rebuild its RAM-only table; the trailing byte reports its **current parent** (`0`=none), so a claim doubles as a parent report for the topology map. **Event-driven** -- sent on a new boot epoch, on boot, on re-attach, on a parent change, and when the depth >= 2 liveness watchdog sees our parent stop covering us -- and re-sent every `MESH_ALIVE_INTERVAL_MS` as a backstop while it has a parent. Rootward hop-by-hop toward the parent; a node with no route yet -- or a relay node that has lost its own parent -- floods it instead, and repeats that flood from `MESH_JOIN_INTERVAL_MAX_MS`, doubling up to `MESH_RECLAIM_MAX_MS`, until a parent is back. |
 | 8 | `ADDR_ALIVE` | 5 | single hop to the parent (absorbed, never forwarded) | `subtree_bitmap[2]` (16-bit; bit `a` = "address `a` is alive in my subtree") | Periodic liveness **aggregate**, so the root node does not evict a deep idle node (whose beacon is link-local and never reaches it). Each node sets its own bit and ORs in the bitmap last reported by each of its children, so **one frame covers a whole subtree**; the parent absorbs the frame it receives into that stored state and never relays the frame itself onward -- the bits instead ride further up only inside the parent's own next periodic aggregate -- so the union of the root node's direct children's bitmaps covers every non-root node each round. **Only a relay node sends one** (a leaf is covered by its parent from its beacon); the root node refreshes last-heard for **every** set bit. Sent while the node holds a parent. |
 | 9 | `TOPOLOGY` | 5 + K | rootward unicast (`dst` = parent) | `parent[1]\|count[1]\|{addr<<4\|cost}*` (K neighbours, 1 byte each -- address and cost each fit a nibble) | The reporting node's view of the graph: its current parent and the neighbours it hears, each with its link cost. **Event-driven** -- attach, re-parent, and any change to the *membership* of the neighbour set (a link appearing or a neighbour being evicted, but **not** a same-neighbour cost drift, which every periodic report nudges with SNR) -- plus a slow backstop; **best-effort** (the backstop recovers a loss). Every node on its rootward path absorbs it, so the root node sees the whole network and a relay node sees its own subtree; a relay node also forwards it one hop rootward. Read the local view with `ATC+MESHTOPO?`. |
@@ -556,12 +556,30 @@ device is deployed in unknown and moving locations, so there is no per-site
 constant to configure and no host involvement.
 
 * **Noise floor at boot.** After the radio is put in permanent RX, `lbt_init()`
-  waits 200 ms so the receiver settles, then takes 32 RSSI samples 5 ms apart
-  (about 360 ms in total), sorts them and averages the quietest 75 % -- dropping
-  the loudest quarter rejects a transient interferer or an actual packet. Reads
+  waits 200 ms so the receiver settles, then takes 32 RSSI samples spread over
+  ~2 s (about 2.2 s in total), sorts them and averages the quietest 75 % --
+  dropping the loudest quarter rejects a transient interferer or an actual
+  packet. The samples are spread out, not a tight burst, because a single
+  frame's airtime at this datarate can run past 100 ms -- long enough that a
+  tight spacing could fit all 32 samples inside one ongoing transmission,
+  leaving nothing for the trim step to discard as a minority outlier. Reads
   of `-128` ("no measurement") are discarded; if nothing usable is left the floor
   falls back to -100 dBm. The sample count, trim fraction, spacing and settle
   time are the `LBT_NOISE_*` macros in `lbt.h`.
+* **Noise floor keeps refreshing after boot.** A dedicated re-measurement would
+  have to block the radio the same ~2 s all over again, repeatedly, so
+  instead every `lbt_channel_busy()` call that finds the channel **clear**
+  donates its already-computed RSSI reading to a running 32-sample population
+  -- a busy reading is excluded, since it is signal/interference rather than
+  ambient floor, and folding it in would bias the estimate upward exactly when
+  the channel is already busy most of the time. Once 32 clear samples have
+  accumulated, the same trimmed-mean as boot recomputes the floor, and the
+  *current* threshold is re-clamped into the refreshed `[noise + delta_min, -70 dBm]`
+  bounds -- not reset to a fresh starting value -- so whatever the adaptive
+  step has already learned survives the refresh. This is what lets the device
+  track a site that has gotten quieter or noisier since boot without a reboot;
+  refresh cadence follows how often the node actually attempts to transmit,
+  which is also when an up-to-date floor matters most.
 * **Starting threshold.** `noise + 8 dB`, clamped to
   `[noise + delta_min, -70 dBm]` (`LBT_DELTA_START_DB`, `LBT_THRESHOLD_MAX_DBM`).
   `delta_min` is how close the threshold may ever come to the measured floor --
@@ -573,34 +591,99 @@ constant to configure and no host involvement.
   averaged and the channel counts as busy when that average is *above* the
   threshold. The module's two reply frames -- the punch/status auto-ACK and the
   nodeward-frame `LINK_ACK` -- are **not** gated by this check (see below).
-* **Slow adaptation**, one step of 1 dB after each window of 32 LBT decisions
-  (`LBT_ADAPT_WINDOW`, `LBT_ADAPT_STEP_DB`):
-  * deferred in ≥ 50 % of the window and retried in < 25 % -> **raise** (too many
-    false-positive deferrals);
-  * deferred in < 50 % and retried in ≥ 25 % and the last received frame's
-    link is good (RSSI ≥ -105 dBm, SNR ≥ -6 dB) -> **lower** (LBT is deferring to
-    interference it should be catching);
-  * retried in ≥ 25 % but that same link looks bad -> **freeze**: that is link
-    margin, not LBT, and moving the threshold either way makes it worse.
+* **Slow adaptation**, one step of 1 dB after each window of at least 32 LBT
+  decisions (`LBT_ADAPT_WINDOW`, `LBT_ADAPT_STEP_DB`) -- see below for why
+  "at least". Two rates are tracked over that window, and they measure
+  different things, over different denominators:
+  * `busy_pct` ("deferred") -- of the window's LBT checks (every attempt to
+    transmit, deferred or not), what fraction saw RSSI above the threshold and
+    held off sending at all. This is purely this node's own caution; it says
+    nothing about whether holding off was actually necessary.
+  * `retx_pct` ("retried") -- of the frames actually **sent** this window
+    (checks minus deferrals), what fraction needed a MAC-level retry or gave
+    up: a hop that *did* go out but got no ACK in time (`lbt_note_retx()`,
+    called from `mesh_pending_tick()`'s ACK-timeout timer -- not from the LBT
+    check itself, so no single retry ties back to a single check; the two
+    event streams are only compared over the same window). Counting against
+    sent frames rather than against every decision matters most exactly when
+    `busy_pct` is high -- precisely the case the **raise** rule below needs
+    `retx_pct` to still mean something, since a channel judged busy most of
+    the time leaves few actual sends to have failed in the first place.
 
-  Every step is clamped to `[noise + delta_min, -70 dBm]`. The inputs are the LBT
-  decision itself, each MAC retransmission / ACK timeout (`lbt_note_retx()` from
-  `mesh_pending_tick`) and the RSSI/SNR of each received frame (`lbt_note_rx()` in
-  `receive_cb`).
+    Below `LBT_RETX_MIN_SENT` (8) sent frames the ratio is too noisy to trust
+    -- one stray retry would swing it wildly -- so the window holds open past
+    `LBT_ADAPT_WINDOW` decisions (accumulating `busy_pct` right along with it,
+    which only makes that estimate more stable) until enough frames have
+    actually gone out to compute a meaningful `retx_pct`.
 
-`ATC+LBT=<dBm>[:<delta_min>]` **pins** the threshold (negative dBm, persisted in
-its own flash record): a pinned value is a calibration, so adaptation and its
-inputs are left alone. The optional second value sets `delta_min` in dB without
-pinning (`ATC+LBT=0:6`). `ATC+LBT=0`, the default, selects the **adaptive**
-threshold -- note this is the reverse of the old meaning of `0`, which used to
-disable the check. The adaptive threshold itself is *not* persisted: it starts
-again from the measured noise floor at every boot, which is what makes the device
-relocatable. `ATC+P2P` and `ATC+P2PM` also return to adaptive: a fresh config
-means the node may be somewhere else, so a pin does not outlive it.
+  `busy_pct` alone can't tell whether LBT is helping: deferring often is only
+  wasteful if nothing would have failed anyway, and `retx_pct` supplies that
+  missing half -- the real outcome LBT exists to prevent. The three rules:
+  * deferred in ≥ 50 % of the window and retried in < 25 % -> **raise**: the
+    threshold is biting on energy that is not actually causing failures
+    (ordinary ambient RSSI, other legitimate traffic), so it is needlessly
+    conservative. Raising it buys back airtime without costing reliability,
+    since the low retry rate shows reliability was not at risk;
+  * deferred in < 50 % and retried in ≥ 25 % and that hop's own neighbour has
+    a good link (RSSI ≥ -105 dBm, SNR ≥ -6 dB) -> **lower**: the channel reads
+    clear most of the time, yet hops keep failing, and the neighbour's own
+    link is fine -- so the likely cause is interference landing in the gap
+    the current threshold is too lax to catch. Lowering it makes LBT defer to
+    that energy instead of transmitting into it;
+  * retried in ≥ 25 % but that neighbour's link looks bad -> **freeze**: the
+    evidence points at a fundamentally marginal link (distance, obstruction,
+    fading), not at interference LBT could have caught. Moving the threshold
+    either way does not fix a weak link -- it only trades one failure mode
+    for another -- so the controller deliberately does nothing. (If both
+    rates are high and the link reads good, none of the three conditions
+    match either: the evidence is ambiguous, so it also holds.)
+
+  The asymmetry between 50 % and 25 % matches the asymmetry in cost: a
+  deferral is cheap (try again shortly), so it takes a *majority* of attempts
+  deferring before calling it excessive, while a failed hop costs a full
+  ACK-timeout round trip, so a lower bar is enough to call that a real
+  problem. Beyond that, the specific numbers (50 %, 25 %, the 32-decision
+  window, the 1 dB step, -105 dBm, -6 dB) are not derived from a formula --
+  they are tuning judgment calls, kept safe by the loop being slow and
+  self-correcting rather than a one-shot decision that has to be exactly
+  right: every step is clamped to `[noise + delta_min, -70 dBm]`, so a bad
+  call can only run for one window before the next one re-evaluates it.
+
+  **Whose link quality "that hop's neighbour" means.** Each pending hop
+  (`mesh_pending_t`) remembers `next_hop`: the neighbour it is actually
+  unicast to over the air (the parent, for a rootward frame; the child
+  whose subtree covers the target, for a nodeward one). On a
+  retry or a give-up, `mesh_pending_tick()` looks that neighbour up in the
+  mesh's own per-neighbour table (`mesh_neighbor_find()`) and passes its
+  smoothed RSSI/SNR (continuously updated from every frame heard from that
+  specific neighbour, not just its beacons) into `lbt_note_retx()`. Sourcing
+  the gate from the specific neighbour a retry concerns, rather than from
+  whichever frame the radio most recently decoded from anyone, keeps it
+  relevant (the overheard frame could be in transit between two unrelated
+  nodes, nowhere near the link actually being judged) and fresh (that
+  neighbour table has its own freshness handling, rather than a single
+  sample that only updates when a frame happens to arrive).
+
+`ATC+LBT=<dBm>[:<delta_min>]`'s first value selects the mode: a negative
+`dBm` sets a **fixed** threshold there and turns adaptation off --
+`lbt_adapt()` is not called and its input counters are not updated while
+fixed; `0`, the default, selects the **adaptive** threshold instead. The
+optional second value sets `delta_min` in dB -- the closest the *adaptive*
+threshold may come to the measured noise floor, so it only has an effect in
+adaptive mode. It can be set in the same command either way, including while
+staying adaptive (`ATC+LBT=0:6`) or alongside a fixed `dBm`, where it is
+simply stored, inert, until adaptation is turned back on.
+
+Whether the threshold is fixed (and at what dBm) and `delta_min` are both
+written to a flash record, so that choice survives a reboot. When fixed, that
+dBm value *is* the threshold -- there is nothing else to compute or store.
+When adaptive, the flash record remembers only the choice of adaptive mode,
+not a value: the threshold the control loop is actually using is recomputed
+from the measured noise floor at every boot, which is what makes the device
+relocatable. `ATC+P2P` and `ATC+P2PM` also
+return to adaptive: a fresh config means the node may be somewhere else, so a
+fixed threshold does not outlive it.
 `ATC+LBT?` reports `<threshold>:<instantaneous RSSI>:<noise floor>:<delta_min>`.
-A device that ran the earlier firmware and still has the bandwidth-derived
-`-115` / `-120` in flash keeps it as a **pin** until the next
-`ATC+P2P`/`ATC+P2PM` (or a typed `ATC+LBT=0`).
 
 A busy channel is treated exactly like a refused send (below): a queued frame
 is retried after the backoff, a host send reports busy/unanswered and the sender
@@ -1347,7 +1430,7 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
 | `mesh_wire.h` / `mesh_wire.cpp` | pure 3-byte header codec (host-tested) |
 | `mesh_alloc.h` / `mesh_alloc.cpp` | pure root-node address allocator (host-tested) |
 | `mesh_route.h` / `mesh_route.cpp` | pure link metric + parent selection (host-tested) |
-| `lbt.h` / `lbt.cpp` | listen-before-talk: boot noise-floor estimate, adaptive threshold (the step function is host-tested) |
+| `lbt.h` / `lbt.cpp` | listen-before-talk: noise-floor estimate (boot, then refreshed), adaptive threshold (the step function is host-tested) |
 | `custom_at.cpp` | AT integration (`MESH`/`ACTIVEROOT`/`STANDBYROOT`/`MESHSTATE`/`MESHTOPO`, `SEND`/`REC`) |
 | `MessageQueue.h` | `SourceAddr` carried from RX to `ATC+REC` |
 | `test/` | host `g++` unit tests for the pure modules |
@@ -1413,7 +1496,7 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
   e.g. `-92:-101:-100:3`), and it must differ between a quiet and a noisy room --
   the same firmware, no configuration. Set `ATC+LBT=0:10` and confirm the reported
   threshold moves to about `noise + 10` and the last field reads `10`, also
-  after a reboot. Then pin it (`ATC+LBT=-100`, persisted
+  after a reboot. Then fix it (`ATC+LBT=-100`, persisted
   across a reboot -- read it back with `ATC+LBT?`), hold the channel busy at
   above-threshold power, and confirm `ATC+SEND` returns `AT_BUSY_ERROR`, the punch
   gets no ACK, and the queued mesh traffic resumes once the interferer stops.
