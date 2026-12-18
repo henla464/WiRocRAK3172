@@ -599,16 +599,23 @@ constant to configure and no host involvement.
     transmit, deferred or not), what fraction saw RSSI above the threshold and
     held off sending at all. This is purely this node's own caution; it says
     nothing about whether holding off was actually necessary.
-  * `retx_pct` ("retried") -- of the frames actually **sent** this window
-    (checks minus deferrals), what fraction needed a MAC-level retry or gave
-    up: a hop that *did* go out but got no ACK in time (`lbt_note_retx()`,
-    called from `mesh_pending_tick()`'s ACK-timeout timer -- not from the LBT
-    check itself, so no single retry ties back to a single check; the two
-    event streams are only compared over the same window). Counting against
-    sent frames rather than against every decision matters most exactly when
+  * `retx_pct` ("retried") -- MAC-level retry events per 100 frames actually
+    **sent** this window (checks minus deferrals), each one a hop that *did*
+    go out but got no ACK in time (`lbt_note_retx()`, called from
+    `mesh_pending_tick()`'s ACK-timeout timer -- not from the LBT check
+    itself, so no single retry ties back to a single check; the two event
+    streams are only compared over the same window). Counting against sent
+    frames rather than against every decision matters most exactly when
     `busy_pct` is high -- precisely the case the **raise** rule below needs
     `retx_pct` to still mean something, since a channel judged busy most of
     the time leaves few actual sends to have failed in the first place.
+
+    Note it counts retry *events*, not failed frames: `mesh_pending_tick()`
+    reports one when it resends and another when it finally gives up, so at
+    `MESH_LINK_RETRIES` = 1 a hop that recovers on its retry contributes 1
+    and a hop that fails outright contributes 2. A `retx_pct` of 15 therefore
+    means roughly 7.5-15 % of sent frames ran into trouble, depending how
+    many of them recovered.
 
     Below `LBT_RETX_MIN_SENT` (8) sent frames the ratio is too noisy to trust
     -- one stray retry would swing it wildly -- so the window holds open past
@@ -619,18 +626,18 @@ constant to configure and no host involvement.
   `busy_pct` alone can't tell whether LBT is helping: deferring often is only
   wasteful if nothing would have failed anyway, and `retx_pct` supplies that
   missing half -- the real outcome LBT exists to prevent. The three rules:
-  * deferred in ≥ 50 % of the window and retried in < 25 % -> **raise**: the
+  * deferred in ≥ 50 % of the window and retried in < 15 % -> **raise**: the
     threshold is biting on energy that is not actually causing failures
     (ordinary ambient RSSI, other legitimate traffic), so it is needlessly
     conservative. Raising it buys back airtime without costing reliability,
     since the low retry rate shows reliability was not at risk;
-  * deferred in < 50 % and retried in ≥ 25 % and that hop's own neighbour has
+  * deferred in < 50 % and retried in ≥ 15 % and that hop's own neighbour has
     a good link (RSSI ≥ -105 dBm, SNR ≥ -6 dB) -> **lower**: the channel reads
     clear most of the time, yet hops keep failing, and the neighbour's own
     link is fine -- so the likely cause is interference landing in the gap
     the current threshold is too lax to catch. Lowering it makes LBT defer to
     that energy instead of transmitting into it;
-  * retried in ≥ 25 % but that neighbour's link looks bad -> **freeze**: the
+  * retried in ≥ 15 % but that neighbour's link looks bad -> **freeze**: the
     evidence points at a fundamentally marginal link (distance, obstruction,
     fading), not at interference LBT could have caught. Moving the threshold
     either way does not fix a weak link -- it only trades one failure mode
@@ -638,11 +645,11 @@ constant to configure and no host involvement.
     rates are high and the link reads good, none of the three conditions
     match either: the evidence is ambiguous, so it also holds.)
 
-  The asymmetry between 50 % and 25 % matches the asymmetry in cost: a
+  The asymmetry between 50 % and 15 % matches the asymmetry in cost: a
   deferral is cheap (try again shortly), so it takes a *majority* of attempts
   deferring before calling it excessive, while a failed hop costs a full
-  ACK-timeout round trip, so a lower bar is enough to call that a real
-  problem. Beyond that, the specific numbers (50 %, 25 %, the 32-decision
+  ACK-timeout round trip, so a much lower bar is enough to call that a real
+  problem. Beyond that, the specific numbers (50 %, 15 %, the 32-decision
   window, the 1 dB step, -105 dBm, -6 dB) are not derived from a formula --
   they are tuning judgment calls, kept safe by the loop being slow and
   self-correcting rather than a one-shot decision that has to be exactly

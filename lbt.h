@@ -49,7 +49,16 @@
 #define LBT_ADAPT_WINDOW         32     /* decisions between adjustment steps */
 #define LBT_ADAPT_STEP_DB         1
 #define LBT_BUSY_HIGH_PCT        50     /* deferred this often -> raise       */
-#define LBT_REXMIT_HIGH_PCT      25     /* retried this often -> maybe lower  */
+/* Retried this often -> stop raising, and lower when the link itself is
+ * fine.  Note this counts retry *events* per frame sent, not frames that
+ * failed: mesh_pending_tick() calls lbt_note_retx() both when it resends and
+ * again when it gives up, so a hop that recovers on its retry contributes 1
+ * and one that fails outright contributes 2 (at MESH_LINK_RETRIES = 1).  15
+ * here therefore corresponds to roughly 7.5-15 % of sent frames having
+ * trouble, depending on how many recover -- deliberately a low bar, since a
+ * failed hop costs a whole ACK-timeout round trip while a deferral only
+ * costs a short wait. */
+#define LBT_REXMIT_HIGH_PCT      15
 /* retx_pct is retries per frame actually sent, not per decision: a deferred
  * decision never produces a retry, so counting it would dilute retx_pct
  * exactly when busy_pct is high -- the one case the raise rule most needs

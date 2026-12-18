@@ -42,6 +42,25 @@ int main()
     /* Retrying hard and busy: the rules disagree, so hold. */
     CHECK(lbt_adapt_threshold(-92, noise, d3, 60, 30, true) == -92);
 
+    /* The retry bar is deliberately low -- a failed hop costs a whole
+     * ACK-timeout round trip, a deferral only a short wait -- so pin the
+     * value as well as the >= boundary either side of it. */
+    CHECK(LBT_REXMIT_HIGH_PCT == 15);
+    {
+        const int at    = LBT_REXMIT_HIGH_PCT;      /* at the bar: counts  */
+        const int below = LBT_REXMIT_HIGH_PCT - 1;  /* just under: does not */
+
+        /* Busy and under the bar -> still raising; at the bar -> stop. */
+        CHECK(lbt_adapt_threshold(-92, noise, d3, 60, below, true) == -91);
+        CHECK(lbt_adapt_threshold(-92, noise, d3, 60, at,    true) == -92);
+        /* Quiet and at the bar -> lower; just under -> leave it alone. */
+        CHECK(lbt_adapt_threshold(-92, noise, d3, 10, at,    true) == -93);
+        CHECK(lbt_adapt_threshold(-92, noise, d3, 10, below, true) == -92);
+        /* At the bar with a bad link freezes, whatever the busy rate. */
+        CHECK(lbt_adapt_threshold(-92, noise, d3, 10, at,    false) == -92);
+        CHECK(lbt_adapt_threshold(-92, noise, d3, 60, at,    false) == -92);
+    }
+
     /* Clamps: never above the cap, never closer than delta_min to the noise. */
     CHECK(lbt_adapt_threshold(-70, noise, d3, 90, 0, true) == -70);
     CHECK(lbt_adapt_threshold(-97, noise, d3, 0, 90, true) == -97);
