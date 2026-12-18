@@ -998,13 +998,28 @@ root's nodeward frames cannot distinguish "the root is dead" from "I am out of
 range".
 
 **Liveness probe.** The standby judges the root alive on the **application-layer
-ACK only** -- the nodeward frame the root's host sends back to a rootward
-frame's origin (`DATA_NODEWARD` with `src` = root and `dst` = the rootward
-frame's source). A `LINK_ACK` does **not** count: the root sends no
-rootward-frame `LINK_ACK` at all, so the standby
-never sees one (a direct child's single hop is confirmed by the app ACK instead).
-Requiring the app ACK also means a
-root whose radio still beacons but whose **host has hung** is caught.
+ACK only** -- the nodeward frame sent back to a rootward frame's origin
+(`DATA_NODEWARD` with `src` = root and `dst` = the rootward frame's source). A
+`LINK_ACK` does **not** count: the root sends no rootward-frame `LINK_ACK` at
+all, so the standby never sees one (a direct child's single hop is confirmed
+by the app ACK instead).
+
+That app ACK is usually sent by the **root's own firmware**, not its host: for
+a WiRoc punch, `mesh_rx_data_rootward()` auto-acks from a hash check on the raw
+payload the moment it decodes a valid frame (`wiroc_ack_requested()`, gated on
+`service_lora_p2p_get_sendack()`), mirroring the plain-P2P auto-ack -- the host
+is only handed the payload afterward, and is not involved in the ack decision
+at all. So **this probe does not by itself catch a hung host**: as long as the
+root's mesh firmware keeps running, it keeps auto-acking valid punches
+whether or not the attached host is still processing them, since host and
+module are separate failure domains (the host is a separate device talking to
+this module over serial AT commands). The probe does catch a root whose
+*firmware* has wedged while its radio still beacons, and a genuinely dead
+radio (no beacon at all) trips the traffic-independent backstop below
+regardless. With `service_lora_p2p_get_sendack()` disabled the module sends no
+auto-ack at all, so an app ACK can then only come from the host explicitly
+sending one -- the one configuration where this probe could incidentally also
+depend on host liveness, though that is outside what this module controls.
 
 For each rootward frame it overhears (deduplicated to one per `(type,src,dst,seq)`):
 
@@ -1021,7 +1036,8 @@ than a normal root reboot, so a reboot resets the run and does **not** cause a
 takeover.
 
 Because this probe is driven by rootward frames it has two blind spots: an **idle network** --
-one where no node is sending rootward frames (no punches) -- gives it nothing to probe,
+one where no node is sending rootward frames (no punches or status messages, both
+auto-acked the same way) -- gives it nothing to probe,
 and a standby that **boots into an already-dead network** never hears the root and so
 never arms a probe. A separate, traffic-independent
 **backstop** covers both: it promotes after `MESH_STANDBY_BACKSTOP_MS` with *no*
@@ -1058,10 +1074,29 @@ answers:
   booting root compares, finds the rival senior, and demotes.
 
 If no rival answers within the window, the booting root asserts and serves. The
-same comparison runs continuously: a **serving** root that hears a **beacon**
-sourced from address 1 that it did not send (it never hears its own frames) answers
-with its identity, so two roots that were booted apart and only later came into
-range resolve the moment they hear each other. Because "lowest device id wins" is a
+same comparison runs continuously, but a single rival beacon does not by itself
+demote anything -- hearing one only triggers *announcing*, not the decision:
+
+* a **serving** root that hears a **beacon** sourced from address 1 that it did
+  not send (it never hears its own frames) reacts by broadcasting its own
+  `ROOT_ANNOUNCE` (`mesh_root_announce_send()`) -- nothing is compared yet, this
+  is just "someone else claims to be root, so let me state who I am";
+* the actual decision happens only when a root *receives* a `ROOT_ANNOUNCE`
+  (`mesh_rx_root_announce()`): it compares device ids and demotes **only if the
+  sender's id is lower** (senior); if the sender is junior it does nothing at
+  all, not even a reply -- the junior side finds out when it, symmetrically,
+  receives *this* root's own announce.
+
+So two roots that were booted apart and only later came into range resolve as
+soon as each has heard the other's periodic beacon (which makes each announce)
+and then each other's announce (which makes the junior one demote) -- at least
+two frames exchanged, not a response to a single beacon. The `ROOT_ANNOUNCE`
+comparison itself has **no debounce or repeat-count**, unlike the standby's
+liveness probe: a single valid announce with a lower device id demotes
+immediately. That is deliberate, not an oversight -- "lowest device id wins" is
+a total order, so there is no ambiguous case to debounce against; the only way
+the decision could be wrong is if the frame itself were wrong, and this code
+path only runs on frames that already passed the PHY CRC. Because the rule is a
 total order, exactly one root survives -- there is no tie-break and no flapping.
 
 The check only matters while a rival is actually present: a lone root reboot pays
@@ -1554,8 +1589,23 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
   rule (lowest device id wins, see above), but note the choice is by device id, not
   by "who was there first": the node with the lower device id keeps address 1, which
   may be the *promoted* node rather than the returning one, so the active gateway can
-  change. Recovery from a genuinely deaf or dead side (a root that cannot hear the
-  other, or a hung host) is still manual.
+  change. Recovery from a genuinely deaf or wedged side is still manual. Two
+  roots that are RF-isolated from each other (out of range, obstructed, or
+  just deployed far apart) never learn the other exists: the root-conflict
+  rule only runs because both roots directly exchange
+  `ROOT_QUERY`/`ROOT_ANNOUNCE` or overhear each other's beacon, so without that
+  contact both keep serving their own side indefinitely, with nothing at the
+  protocol level to detect or resolve it -- a person has to notice two active
+  roots and power one down. And while the standby's app-ACK probe does catch a
+  root whose mesh *firmware* has wedged while its radio still beacons (see
+  *Liveness probe* above), it does **not** by itself catch a **hung host**: the
+  ack it watches for is normally generated by the root's own firmware, not its
+  host, so the root keeps looking alive to the rest of the mesh however
+  unresponsive its attached host actually is -- the module and the host are
+  separate failure domains, and this protocol has no visibility into the
+  host's own liveness. Recovering from a hung host, specifically, needs a
+  watchdog on the host side; the mesh layer cannot detect or promote around it
+  at all.
 * A **direct child** of the root node gets no `LINK_ACK` in either direction, so neither
   its rootward frame nor a nodeward frame to it is retransmitted at the mesh layer -- both rely entirely
   on the application-layer ACK (and retry). This is safe only because WiRoc's protocol

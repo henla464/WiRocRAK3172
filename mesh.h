@@ -339,8 +339,10 @@ bool mesh_ack_diag_take(uint8_t *src, uint8_t *reason);
  * Liveness is probed on the application-layer ACK only.  After overhearing a
  * rootward frame the standby expects a DATA_NODEWARD addressed back to that
  * rootward frame's origin within MESH_STANDBY_PROBE_MS; a LINK_ACK does not
- * count (a direct child of the root gets none), so this also catches a root
- * whose host has hung while its radio still beacons.  Only rootward frames
+ * count (a direct child of the root gets none).  That ack is normally sent by
+ * the root's own firmware (mesh_rx_data_rootward's auto-ack, independent of
+ * its host), so this probe reflects the root's mesh firmware being alive, not
+ * its host -- a hung host is not caught by this alone.  Only rootward frames
  * heard at >= MESH_STANDBY_MIN_SNR are probed, one probe is in flight at a
  * time (so a node's two quick rootward frames are not two independent
  * trials), and the misses must span MESH_STANDBY_MIN_WINDOW_MS
