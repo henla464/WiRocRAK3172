@@ -73,15 +73,15 @@ bool init_config_at(void)
 	bool ok = true;
 
 	// P2PM: mesh-aware P2P config.  This is NOT wire-compatible with the
-	// legacy ATC+P2P command: the runtime-config selector is the first
+	// ATC+P2P command: the runtime-config selector is the first
 	// parameter and an optional mesh tail may follow.  New hosts use this.
 	ok &= api.system.atMode.add((char *)"P2PM",
 								 (char *)"Configure in P2P mesh mode. Usage: ATC+P2PM=<runtime config 0|1>:<frequency>:<spreading factor>:<bandwidth>:<coding rate>:<preamble length>:<tx power>:<low data rate optimize>:<crc on>:<rx gain>:<drf1268dscompatmode>:<sendack>:<payload length>[:<mesh>:<root>:<standby>:<deviceid>]",
 								 (char *)"P2PM", config_handler,
 								 RAK_ATCMD_PERM_READ | RAK_ATCMD_PERM_WRITE);
 
-	// P2P: the original, legacy-compatible P2P config command kept for old
-	// hosts.  It has the same layout as the pre-mesh firmware on main.
+	// P2P: the original P2P config command, kept for old hosts.  It has the
+	// same layout as the pre-mesh firmware on main.
 	ok &= api.system.atMode.add((char *)"P2P",
 								 (char *)"Configure in P2P mode. Usage: ATC+P2P=<frequency>:<spreading factor>:<bandwidth>:<coding rate>:<preamble length>:<tx power>:<low data rate optimize>:<crc on>:<rx gain>:<drf1268dscompatmode>:<sendack>:<payload length>",
 								 (char *)"P2P", config_handler_legacy,
@@ -1089,14 +1089,14 @@ int config_handler(SERIAL_PORT port, char *cmd, stParam *param)
 
 
 /**
- * @brief Configures the P2P parameters of the device (legacy ATC+P2P)
+ * @brief Configures the P2P parameters of the device (ATC+P2P)
  *
  * This is the original command handler as it existed on the main branch,
  * before the mesh work.  It is kept verbatim so that old hosts that speak
- * the legacy ATC+P2P layout keep working.  The mesh-aware variant lives in
+ * the ATC+P2P layout keep working.  The mesh-aware variant lives in
  * config_handler() and is exposed as ATC+P2PM.
  *
- * Legacy layout: <frequency>:<spreading factor>:<bandwidth>:<coding rate>:
+ * ATC+P2P layout: <frequency>:<spreading factor>:<bandwidth>:<coding rate>:
  * <preamble length>:<tx power>:<low data rate optimize>:<crc on>:<rx gain>:
  * <drf1268dscompatmode>:<sendack>:<payload length>[:<runtime config 0|1>]
  *
@@ -1278,7 +1278,7 @@ int config_handler_legacy(SERIAL_PORT port, char *cmd, stParam *param)
         lbt_set_rssi_limit(0);
 
         set_useRuntimeConfigP2P(false);
-        // A host that speaks the legacy ATC+P2P command is not mesh-aware, so
+        // A host that speaks the ATC+P2P command is not mesh-aware, so
         // force mesh off.  Otherwise ATC+SEND/ATC+REC would keep taking the
         // mesh path (rootward/nodeward routing) instead of plain P2P.
         mesh_set_enabled(false);
@@ -1452,7 +1452,7 @@ int config_handler_legacy(SERIAL_PORT port, char *cmd, stParam *param)
         // P2P/P2PM means the node may be somewhere else, so go adaptive.
         lbt_set_rssi_limit(0);
         service_lora_p2p_config();
-        // A host that speaks the legacy ATC+P2P command is not mesh-aware, so
+        // A host that speaks the ATC+P2P command is not mesh-aware, so
         // force mesh off (see config_handler_legacy stored-config branch).
         mesh_set_enabled(false);
         mesh_config_save();

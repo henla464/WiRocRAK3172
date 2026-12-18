@@ -6,7 +6,7 @@ direct radio range. This document describes the optional **mesh mode**, which ad
 automatic multi-hop routing so that distant nodes can still reach the gateway.
 
 Mesh mode is **opt-in** and off by default: with it disabled the firmware behaves
-exactly as before (legacy P2P), so existing deployments are unaffected.
+exactly as before (P2P mode), so existing deployments are unaffected.
 
 ## Model
 
@@ -46,12 +46,12 @@ exactly as before (legacy P2P), so existing deployments are unaffected.
 | `ATC+MESHTOPODIAG=?` | **(temporary)** Read back the last topology frame that arrived malformed -- a length/count mismatch or an out-of-range link cost -- as `<src>:<plen>:<count>:<rssi>:<snr>:<gap_ms>:<raw payload hex>`; `gap_ms` is how long since the previous frame of any type arrived (0 = none since boot). Empty when none since the last read. |
 | `ATC+MESHACKDIAG=?` | **(temporary)** Read back why the last `DATA_ROOTWARD` auto-ACK was or was not sent, as `<src>:<reason>` (`0` = ack sent, `1` = `wiroc_ack_requested()` false, `2` = `dst < 2`, `3` = LBT busy, `4` = `psend` refused); empty when none since the last read. |
 | `ATC+P2PM=<runcfg>:...,[:<mesh>:<root>:<standby>:<deviceid>]` | Mesh-aware P2P config: mesh flags and node device id as trailing params. |
-| `ATC+P2P=<...>` | Original legacy P2P config, kept for old hosts (see below). |
+| `ATC+P2P=<...>` | Original P2P config command, kept for old hosts (see below). |
 
 > **`ATC+P2P` vs `ATC+P2PM`.** The mesh-aware config command is `ATC+P2PM`, whose
 > layout is **not** compatible with the original `ATC+P2P` (it adds a mandatory
 > leading runtime selector and an optional mesh tail). The original `ATC+P2P`
-> command is still registered for pre-mesh hosts; it has the legacy layout and
+> command is still registered for pre-mesh hosts; it has the original layout and
 > **forces mesh mode off** (persisted), so `ATC+SEND`/`ATC+REC` keep their plain
 > P2P semantics. Old hosts therefore cannot enable the mesh or supply a node
 > device id, and using `ATC+P2P` on a mesh-configured device disables the mesh.
@@ -80,7 +80,7 @@ with fields:
 
 * `<runcfg>` -- runtime-config selector, a single digit at `argv[0]`: `0` = use the
   flash-stored config, `1` = use the runtime config.
-* 12 radio params -- unchanged from the legacy `ATC+P2P`.
+* 12 radio params -- unchanged from `ATC+P2P`.
 * `<mesh>` -- mesh enable flag (`0`/`1`).
 * `<root>` -- active root node / gateway flag (`0`/`1`).
 * `<standby>` -- passive standby root flag (`0`/`1`).
@@ -179,7 +179,7 @@ below.
 Addresses travel in the AT interface, so the host is updated in lock-step:
 
 * **`ATC+SEND=<dest>:<hexpayload>`** -- optional leading destination address.
-  `dest=0` means "the root node / default" and is what legacy P2P and every
+  `dest=0` means "the root node / default" and is what P2P mode and every
   non-root mesh node use. A non-zero `dest` is honoured **only by the root node**
   as a nodeward frame to that node; on a non-root it is ignored and the payload goes
   to the root node anyway. The legacy single-parameter form `ATC+SEND=<hexpayload>`
@@ -586,7 +586,7 @@ constant to configure and no host involvement.
   3 dB by default, settable at runtime with `ATC+LBT=<dBm|0>:<dB>` and persisted
   (1..40 dB). If the site is louder than -70 dBm the noise-relative lower bound
   wins and the threshold sits at `noise + delta_min`.
-* **Before every transmission** -- a queued mesh frame or a legacy P2P
+* **Before every transmission** -- a queued mesh frame or a P2P-mode
   `ATC+SEND` -- three back-to-back `SUBGRF_GetRssiInst()` reads are
   averaged and the channel counts as busy when that average is *above* the
   threshold. The module's two reply frames -- the punch/status auto-ACK and the
@@ -724,11 +724,11 @@ on who wants the transmission:
   nodeward frame) is
   **not queued**. The frame is tried **once, immediately**: if the radio refuses it
   the AT handler returns `AT_BUSY_ERROR` and the **host owns the backoff and
-  resend**, exactly like legacy P2P mode. If the frame does go out, it is still
+  resend**, exactly like P2P mode. If the frame does go out, it is still
   armed in the pending slot, so a lost *hop* is retried by the mesh MAC (below)
   independently of the host.
 
-The legacy P2P `ATC+SEND` runs without CAD too (see above); `ATC+P2P` /
+The P2P-mode `ATC+SEND` runs without CAD too (see above); `ATC+P2P` /
 `ATC+P2PM` persist `AT+CAD=0` on every config. It still takes the RSSI check:
 `ATC+SEND` answers `AT_BUSY_ERROR`, so a host send never transmits into a channel
 the limit calls busy.
@@ -1556,5 +1556,5 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
   node reports what *it* hears, so the graph is directed and may be asymmetric), and
   only a node's own row is live -- every other row is as fresh as that node's last
   report (until `MESH_TOPO_HOLD_MS`). Nothing in the routing path depends on it.
-* Mesh and legacy P2P must not share a channel at the same time (mode is exclusive,
+* Mesh and P2P mode must not share a channel at the same time (mode is exclusive,
   and no magic byte distinguishes the two framings).

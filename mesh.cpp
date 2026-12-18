@@ -3600,7 +3600,7 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
      * payload into a MESH_MAX_FRAME stack buffer, and mesh_set_pending() into
      * one in .bss, neither of which checks.  The radio hands us whatever length
      * the PHY reported -- up to 255 bytes, and any frame on our channel and
-     * syncword will do, a legacy plain-P2P station's long message included --
+     * syncword will do, a plain-P2P station's long message included --
      * so without this an oversized frame whose header happens to decode as a
      * relayable type overruns those buffers by up to ~190 bytes.  One gate at
      * the single entry point, rather than a check in each relay path. */
