@@ -1150,13 +1150,14 @@ joiner's re-broadcast of the echo of its own request adds no coverage it does no
 already have, and it puts that node on the air exactly while the root node is
 answering -- which costs the joiner the `ADDR_ASSIGN` it is waiting for.
 
-## Narrowband (31.25 kHz) operation
+## Narrowband operation
 
 The mesh is designed to run at **31.25 kHz bandwidth** (the RAK bandwidth *enum*
-index `7`; "32 kHz" is really 31.25 kHz) with SF5-SF8. Set it with
-`ATC+P2PM=0:<freq>:<sf>:7:<cr>:...` (the leading `0` is the mandatory
+index `7`; "32 kHz" is really 31.25 kHz) with SF5-SF8, or at **10.4 kHz**
+(index `4`) with SF5-SF6. Set it with
+`ATC+P2PM=0:<freq>:<sf>:<bw idx>:<cr>:...` (the leading `0` is the mandatory
 runtime-config selector) -- `service_lora_p2p_set_bandwidth()` takes the raw
-index, so `7` passes straight through.
+index, so `7` or `4` passes straight through.
 
 The firmware computes airtimes from the live radio parameters
 (`service_lora_p2p_get_sf()/_get_bandwidth()`) using
@@ -1165,20 +1166,42 @@ The firmware computes airtimes from the live radio parameters
 At **SF5 and SF6** the SX126x drops the `+8` from that numerator (20 header bits,
 not 28) and the preamble carries 6.25 rather than 4.25 extra symbols; the
 implementation special-cases both, so the figures below hold across the range.
-For the frame sizes (CR 4/5, preamble 8, CRC on), approximate airtimes are:
+For the frame sizes (CR 4/5, preamble 8, CRC on), computed airtimes are (10.4 kHz
+costs roughly 3x as long on air as 31.25 kHz at the same SF, since
+`Tsym = 2^SF / BW` scales inversely with bandwidth; 10.4 kHz only runs SF5-SF6):
 
-| on-air frame | bytes | SF5 | SF6 | SF7 | SF8 |
-|---|---|---|---|---|---|
-| BEACON | 4 | 36 ms | 72 ms | 123 ms | 246 ms |
-| LINK_ACK | 4 | 36 ms | 72 ms | 123 ms | 246 ms |
-| ADDR_TABLE | 5 | 41 ms | 72 ms | 123 ms | 246 ms |
-| ADDR_ALIVE | 5 | 41 ms | 72 ms | 123 ms | 246 ms |
-| JOIN_REQ / ADDR_ASSIGN | 9 | 46 ms | 82 ms | 164 ms | 287 ms |
-| ADDR_CLAIM | 10 | 52 ms | 93 ms | 165 ms | 289 ms |
-| TOPOLOGY (8 neighbours, worst case) | 20 | 71 ms | 120 ms | 219 ms | 390 ms |
-| DATA (15-byte payload) | 18 | 67 ms | 113 ms | 205 ms | 369 ms |
-| DATA (7-byte payload) | 10 | 52 ms | 93 ms | 165 ms | 289 ms |
-| DATA (27-byte payload) | 30 | 92 ms | 154 ms | 287 ms | 492 ms |
+| on-air frame | bytes | 31.25 kHz SF5 | 31.25 kHz SF6 | 31.25 kHz SF7 | 31.25 kHz SF8 | 10.4 kHz SF5 | 10.4 kHz SF6 |
+|---|---|---|---|---|---|---|---|
+| BEACON | 4 | 38 ms | 66 ms | 123 ms | 246 ms | 114 ms | 197 ms |
+| LINK_ACK | 4 | 38 ms | 66 ms | 123 ms | 246 ms | 114 ms | 197 ms |
+| ADDR_TABLE | 5 | 38 ms | 76 ms | 123 ms | 246 ms | 114 ms | 228 ms |
+| ADDR_ALIVE | 5 | 38 ms | 76 ms | 123 ms | 246 ms | 114 ms | 228 ms |
+| JOIN_REQ / ADDR_ASSIGN | 9 | 49 ms | 87 ms | 164 ms | 287 ms | 145 ms | 259 ms |
+| ADDR_CLAIM | 10 | 49 ms | 87 ms | 164 ms | 287 ms | 145 ms | 259 ms |
+| TOPOLOGY (8 neighbours, worst case) | 20 | 69 ms | 127 ms | 226 ms | 410 ms | 207 ms | 382 ms |
+| DATA (15-byte payload) | 18 | 64 ms | 117 ms | 205 ms | 369 ms | 191 ms | 351 ms |
+| DATA (7-byte payload) | 10 | 49 ms | 87 ms | 164 ms | 287 ms | 145 ms | 259 ms |
+| DATA (27-byte payload) | 30 | 90 ms | 158 ms | 287 ms | 492 ms | 268 ms | 474 ms |
+
+(BEACON and ADDR_ALIVE/ADDR_TABLE cross LoRa's per-symbol payload-count boundary
+differently at SF5/SF6 despite being only 1 byte apart, so their airtimes genuinely
+diverge there -- it is not a rounding artifact.)
+
+**Effective per-hop ACK timeout (`ackms`).** `ATC+MESHSTATE?` reports
+`mesh_link_ack_timeout_for()`'s result for a representative 35-byte frame
+(`MESH_HEADER_SIZE + 32`) -- `~2x` that frame's airtime plus one
+`MESH_TIMER_PERIOD_MS` tick, floored at 500 ms (see *MAC / link reliability*):
+
+| | SF5 | SF6 | SF7 | SF8 |
+|---|---|---|---|---|
+| 31.25 kHz | **500 ms** (floored) | 558 ms | 816 ms | 1348 ms |
+| 10.4 kHz | 798 ms | 1272 ms | -- | -- |
+
+This is a representative figure, not a single value applied everywhere: the
+real per-hop timeout is computed per frame from that frame's own length, so a
+short control frame (a 4-byte `LINK_ACK` or `BEACON`) gets a noticeably
+shorter window than 35 bytes implies -- e.g. at 31.25 kHz/SF8 a 4-byte frame's
+raw timeout is `2x246 + 200 = 692 ms`, well under the 1348 ms above.
 
 Two structural facts matter: the **fixed per-frame cost** (preamble + header symbols
 = 12.25 symbols) is large -- at SF7 a 4-byte ACK spends ~40% of its airtime on the
@@ -1240,21 +1263,23 @@ with it.
 
 **Control-plane occupancy, % of wall-clock time (LINK_ACK and data excluded)**
 
-| topology | nodes (non-root) | SF5 | SF6 | SF7 | SF8 |
-|---|---|---|---|---|---|
-| **deep tree**              | 4  | 0.3% | 0.5% | 0.9% | 1.8% |
-|                           | 9  | 0.3% | 0.6% | 1.1% | 2.2% |
-|                           | 14 | 0.4% | 0.8% | 1.3% | 2.7% |
-| **average 1.5 hops**       | 4  | 0.2% | 0.4% | 0.7% | 1.4% |
-|                           | 9  | 0.4% | 0.7% | 1.3% | 2.6% |
-|                           | 14 | 0.6% | 1.2% | 2.0% | 4.1% |
-| **average 2 hops**         | 4  | 0.3% | 0.5% | 0.8% | 1.6% |
-|                           | 9  | 0.5% | 1.0% | 1.6% | 3.3% |
-|                           | 14 | 0.7% | 1.4% | 2.4% | 4.9% |
+| topology | nodes (non-root) | 31.25 kHz SF5 | 31.25 kHz SF6 | 31.25 kHz SF7 | 31.25 kHz SF8 | 10.4 kHz SF5 | 10.4 kHz SF6 |
+|---|---|---|---|---|---|---|---|
+| **deep tree**              | 4  | 0.3% | 0.5% | 0.9% | 1.8% | 0.8% | 1.5% |
+|                           | 9  | 0.3% | 0.6% | 1.1% | 2.2% | 1.0% | 1.8% |
+|                           | 14 | 0.4% | 0.7% | 1.3% | 2.7% | 1.2% | 2.2% |
+| **average 1.5 hops**       | 4  | 0.2% | 0.4% | 0.7% | 1.4% | 0.7% | 1.2% |
+|                           | 9  | 0.4% | 0.7% | 1.3% | 2.6% | 1.2% | 2.1% |
+|                           | 14 | 0.6% | 1.1% | 2.0% | 4.1% | 1.9% | 3.4% |
+| **average 2 hops**         | 4  | 0.3% | 0.5% | 0.8% | 1.6% | 0.8% | 1.4% |
+|                           | 9  | 0.5% | 0.9% | 1.6% | 3.3% | 1.5% | 2.7% |
+|                           | 14 | 0.8% | 1.4% | 2.4% | 4.9% | 2.3% | 4.1% |
 
-The idle control plane stays within a few percent even at SF8. The worst cell -- the
-average-2-hop 14-node tree -- reaches 4.9%, **beacon-dominated** (beacons 3.2%,
-table 0.8%, liveness 0.8%); the aggregated liveness term is `O(F)` (relay count) and
+The idle control plane stays within a few percent even at the slowest datarates. The
+worst cell -- the average-2-hop 14-node tree at **31.25 kHz/SF8** -- reaches 4.9%,
+**beacon-dominated** (beacons 3.2%, table 0.8%, liveness 0.8%); 10.4 kHz's own worst
+cell (the same topology at SF6) reaches 4.1%, still below it, since 10.4 kHz tops out
+at SF6 rather than SF8. The aggregated liveness term is `O(F)` (relay count) and
 depth-free, and only relay nodes send one, so the adaptive/leaf beacon back-off is the
 remaining lever on the worst case. Churn adds
 change-triggered `ADDR_TABLE` floods on top of the backstop counted here.
@@ -1266,8 +1291,8 @@ of total wall-clock time**. `LINK_ACK` is deliberately excluded from both the
 target and the table: it is a per-hop cost that scales with data traffic, not a
 fixed control-plane load. At the 300 s liveness-aggregate interval the target holds for
 **every
-topology up to 14 nodes across the whole SF5-SF8 range** (worst cell: the
-average-2-hop 14-node tree at SF8, 4.9%).
+topology up to 14 nodes across every datarate this mesh runs at -- 31.25 kHz/SF5-SF8
+and 10.4 kHz/SF5-SF6** (worst cell: the average-2-hop 14-node tree at 31.25 kHz/SF8, 4.9%).
 
 ### Punch throughput
 
@@ -1295,20 +1320,20 @@ slightly faster than shown).
 `nodes` is the number of **non-root nodes** (the root node, address 1, is not
 counted); `d_avg` is the **mean hop count** from a node to the root node (the
 rootward frame's hop cost, and -- since the ACK is steered back down the same
-tree -- the nodeward frame's too); and the SF5-SF8 columns are **punches per
-minute** at that spreading factor.
+tree -- the nodeward frame's too); and the remaining columns are **punches per
+minute** at that bandwidth and spreading factor.
 
-| topology | nodes (non-root) | `d_avg` (mean hops to root) | SF5 | SF6 | SF7 | SF8 |
-|---|---|---|---|---|---|---|
-| **deep tree**              | 4  | 2.5  | 162 | 91 | 51 | 28 |
-|                           | 9  | 3.3  | 129 | 73 | 41 | 23 |
-|                           | 14 | 3.6  | 120 | 68 | 38 | 21 |
-| **average 1.5 hops**       | 4  | 1.5  | 240 | 132 | 75 | 41 |
-|                           | 9  | 1.6  | 229 | 127 | 72 | 39 |
-|                           | 14 | 1.5  | 240 | 132 | 75 | 41 |
-| **average 2 hops**         | 4  | 2.0  | 194 | 108 | 61 | 33 |
-|                           | 9  | 2.0  | 194 | 108 | 61 | 33 |
-|                           | 14 | 2.1  | 186 | 104 | 59 | 32 |
+| topology | nodes (non-root) | `d_avg` (mean hops to root) | 31.25 kHz SF5 | 31.25 kHz SF6 | 31.25 kHz SF7 | 31.25 kHz SF8 | 10.4 kHz SF5 | 10.4 kHz SF6 |
+|---|---|---|---|---|---|---|---|---|
+| **deep tree**              | 4  | 2.5  | 187 | 104 | 57 | 32 | 63 | 35 |
+|                           | 9  | 3.3  | 146 | 81 | 45 | 25 | 49 | 27 |
+|                           | 14 | 3.6  | 135 | 75 | 41 | 23 | 45 | 25 |
+| **average 1.5 hops**       | 4  | 1.5  | 289 | 161 | 89 | 49 | 97 | 54 |
+|                           | 9  | 1.6  | 274 | 153 | 84 | 46 | 92 | 51 |
+|                           | 14 | 1.5  | 289 | 161 | 89 | 49 | 97 | 54 |
+| **average 2 hops**         | 4  | 2.0  | 227 | 127 | 70 | 39 | 76 | 42 |
+|                           | 9  | 2.0  | 227 | 127 | 70 | 39 | 76 | 42 |
+|                           | 14 | 2.1  | 218 | 121 | 67 | 37 | 73 | 41 |
 
 Because the ACK is steered, the **exchange cost depends only on the hop count
 `d_avg`**, not on the number of relay nodes (see below).
@@ -1359,11 +1384,15 @@ average 2 hops:
 relay nodes = 10 (M + 4 + 5)   d_avg = 2.1
 ```
 
-| tree | rootward unicast `d_avg x 369 ms` | `LINK_ACK` (target) | steered ACK unicast `d_avg x 289 ms` | exchange | punches/min |
+Worked out at **31.25 kHz/SF8** -- the slowest, most airtime-expensive config this mesh
+runs at, so the hop-count effect the three shapes illustrate is the most pronounced
+(`air18` = 369 ms, `air10` = 287 ms, `air4` = 246 ms; see the airtime table above):
+
+| tree | rootward unicast `d_avg x 369 ms` | `LINK_ACK` (target) | steered ACK unicast `d_avg x 287 ms` | exchange | punches/min |
 |---|---|---|---|---|---|
-| deep tree | 1328 ms | 1 x 246 = 246 ms | **3.6 x 289 = 1040 ms** | 2614 ms | 23 |
-| average 1.5 hops | 554 ms | 1 x 246 = 246 ms | **1.5 x 289 = 434 ms** | 1234 ms | **49** |
-| average 2 hops | 775 ms | 1 x 246 = 246 ms | **2.1 x 289 = 607 ms** | 1628 ms | 37 |
+| deep tree | 1328 ms | 1 x 246 = 246 ms | **3.6 x 287 = 1033 ms** | 2607 ms | 23 |
+| average 1.5 hops | 554 ms | 1 x 246 = 246 ms | **1.5 x 287 = 431 ms** | 1231 ms | **49** |
+| average 2 hops | 775 ms | 1 x 246 = 246 ms | **2.1 x 287 = 603 ms** | 1624 ms | 37 |
 
 (`LINK_ACK` is a 4-byte frame -- 246 ms at SF8 -- sent only by the nodeward frame's
 target for the last hop of the return leg; it is absent for a punch whose origin is a direct
@@ -1379,7 +1408,8 @@ on air in the `ADDR_ALIVE` aggregates, so no reverse source-route is needed.
 ### Realistic throughput (store-and-forward included)
 
 The tables above count **on-air airtime only** -- an exchange is the frames packed
-edge-to-edge, `d_avg*(air18+air10)+2*air4`, as if a relay forwarded the instant it
+edge-to-edge, `d_avg*(air18+air10)+air4` (the same formula as *Punch throughput*
+above), as if a relay forwarded the instant it
 heard a frame. In practice each hop also pays a **store-and-forward wait**: every
 transmission is queued and drained later, so the gap between hearing a frame and
 forwarding it is dead air. That wait is set by whichever drains the queue first:
@@ -1399,25 +1429,25 @@ tick. The exchange has about `d_avg` hops on the rootward leg and `d_avg` on the
 steered-ACK leg, so add roughly
 
 ```
-T_real  ~=  d_avg*(air18 + air10) + 2*air4  +  2*d_avg*25 ms
-             \_____ airtime (as tabulated) _____/   \_ fast store-and-forward, mean _/
+T_real  ~=  d_avg*(air18 + air10) + air4  +  2*d_avg*25 ms
+             \_____ airtime (as tabulated) ____/   \_ fast store-and-forward, mean _/
 ```
 
 Because the fixed per-hop term is small (25 ms), it is **not SF-scaling-dominated**:
 it is a modest, roughly constant penalty that the long SF8 frames already dwarf.
 The result is a **practical upper bound**:
 
-| topology | nodes (non-root) | SF5 | SF6 | SF7 | SF8 |
-|---|---|---|---|---|---|
-| **deep tree**              | 4  | 121 | 77 | 46 | 27 |
-|                           | 9  | 95 | 61 | 37 | 21 |
-|                           | 14 | 88 | 56 | 34 | 20 |
-| **average 1.5 hops**       | 4  | 184 | 114 | 68 | 39 |
-|                           | 9  | 175 | 108 | 65 | 37 |
-|                           | 14 | 184 | 114 | 68 | 39 |
-| **average 2 hops**         | 4  | 146 | 91 | 55 | 31 |
-|                           | 9  | 146 | 91 | 55 | 31 |
-|                           | 14 | 141 | 88 | 53 | 30 |
+| topology | nodes (non-root) | 31.25 kHz SF5 | 31.25 kHz SF6 | 31.25 kHz SF7 | 31.25 kHz SF8 | 10.4 kHz SF5 | 10.4 kHz SF6 |
+|---|---|---|---|---|---|---|---|
+| **deep tree**              | 4  | 135 | 86 | 51 | 30 | 56 | 32 |
+|                           | 9  | 104 | 66 | 40 | 23 | 43 | 25 |
+|                           | 14 | 96 | 61 | 37 | 22 | 40 | 23 |
+| **average 1.5 hops**       | 4  | 212 | 134 | 80 | 46 | 87 | 51 |
+|                           | 9  | 201 | 127 | 76 | 44 | 82 | 48 |
+|                           | 14 | 212 | 134 | 80 | 46 | 87 | 51 |
+| **average 2 hops**         | 4  | 165 | 105 | 62 | 36 | 68 | 40 |
+|                           | 9  | 165 | 105 | 62 | 36 | 68 | 40 |
+|                           | 14 | 158 | 100 | 60 | 35 | 65 | 38 |
 
 Like the tables above these are **punches per minute** for a single closed-loop flow
 (the host sends the next punch only after the previous ACK). The per-hop term is a
@@ -1454,7 +1484,8 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
   `ATC+SEND` arrives at the root node's `ATC+REC` with `srcaddr` = its own address; an
   app-level ACK sent back with `ATC+SEND=<addr>:...` reaches it.
 * **Narrowband**: run two devices at `ATC+P2PM=0:<freq>:<sf>:7:<cr>:...` (31.25 kHz) for SF5
-  and SF8; verify join, rootward traffic, nodeward traffic, and that `ATC+MESHSTATE?`
+  and SF8, and at `ATC+P2PM=0:<freq>:<sf>:4:<cr>:...` (10.4 kHz) for SF5 and SF6; verify
+  join, rootward traffic, nodeward traffic, and that `ATC+MESHSTATE?`
   reports the derived `ackms` and the measured `overhead%`.
 * **Lab, multi-hop**: three nodes in a line with the far one out of the root node's
   range -> it reaches the root node through the middle relay node; perturb SNR and confirm
