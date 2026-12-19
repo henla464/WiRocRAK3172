@@ -2448,8 +2448,8 @@ static void mesh_rx_data_rootward(const mesh_header_t *h, const uint8_t *payload
         uint8_t status = 0;
         if (service_lora_p2p_get_sendack() &&
             wiroc_ack_requested(payload, plen, 0, ackHash)) {
-            uint8_t ack[7] = {0x85, ackHash[0], ackHash[1],
-                              ackHash[0], ackHash[1], ackHash[0], ackHash[1]};
+            uint8_t ack[WIROC_ACK_LEN];
+            wiroc_build_ack(ack, ackHash);
             if (mesh_send_nodeward(h->src, ack, sizeof(ack), true)) {
                 status = 0x80;
                 s_ack_diag_reason = 0;
@@ -2637,9 +2637,7 @@ static bool mesh_ack_matches_pending_up(const uint8_t *payload, uint8_t plen)
     const mesh_pending_t *p = &s_pending[MESH_PEND_UP];
     uint8_t want[2];
 
-    if (plen != 7 || payload[0] != 0x85 ||
-        payload[1] != payload[3] || payload[3] != payload[5] ||
-        payload[2] != payload[4] || payload[4] != payload[6]) {
+    if (!wiroc_is_ack_shape(payload, plen)) {
         return false;                   /* not the ACK frame shape */
     }
     if (!p->active || p->len <= MESH_HEADER_SIZE) {
@@ -3638,16 +3636,25 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
     /* A frame that failed the PHY CRC reaches us for exactly one reason: so the
      * host can run its own Reed-Solomon ECC over a data payload the hardware
      * would otherwise have thrown away.  Nothing about such a frame is
-     * trustworthy -- its header failed the same check its payload did -- so it
-     * feeds no state (neighbour table, link cost, liveness, pendings, dedup)
-     * and is never relayed: a garbled dst/hops would only inject it somewhere
-     * arbitrary, and a garbled src would credit the wrong node.
+     * cryptographically trustworthy -- its header failed the same check its
+     * payload did -- so delivery to our own host, below, still treats it that
+     * way: it feeds no state (neighbour table, link cost, liveness, pendings)
+     * beyond what the untrusted header already drives.
      *
      * Delivery still consults the untrusted header for addressing, because the
      * alternative is worse: handing the host every corrupt frame we overhear
      * would have each relay deliver copies of other nodes' punches.  A
      * mis-addressed frame therefore costs the host one failed ECC attempt,
-     * which is the whole point of forwarding it in the first place. */
+     * which is the whole point of forwarding it in the first place.
+     *
+     * When the frame is not ours to deliver, it gets one more chance before
+     * being dropped: a cheap plausibility filter (not a cryptographic one --
+     * no hash is computed or checked here) on the header and payload shape.
+     * A corrupted frame that happens to produce a plausible header (a known
+     * neighbour as last_hop, in-range hops/src) and the right payload length
+     * can still be relayed with corrupted content -- an accepted trade for
+     * giving a frame corrupted two or more hops out a chance to recover,
+     * instead of only ever getting ECC'd on its last hop. */
     if (!crc_ok) {
         bool for_us = (h.type == MESH_TYPE_DATA_ROOTWARD)
                           ? mesh_at_root()  /* root delivers, standby mirrors */
@@ -3659,6 +3666,44 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
             mesh_deliver_to_host(buf + MESH_HEADER_SIZE,
                                  (uint8_t)(len - MESH_HEADER_SIZE),
                                  h.src, MESH_HOST_STATUS_CRC_ERROR);
+        } else if (h.type == MESH_TYPE_DATA_ROOTWARD &&
+                   h.dst == mesh_get_address() &&
+                   h.hops > 1 && h.hops <= MESH_DEFAULT_TTL &&
+                   h.src >= MESH_FIRST_NONROOT_ADDR && h.src <= MESH_ADDR_MAX &&
+                   mesh_neighbor_find(h.last_hop) != NULL &&
+                   s_route.parent_addr != MESH_ADDR_NONE &&
+                   wiroc_payload_length_ok(buf + MESH_HEADER_SIZE,
+                                           (uint8_t)(len - MESH_HEADER_SIZE), 0) &&
+                   !mesh_dedup_check(MESH_TYPE_DATA_ROOTWARD, h.src, h.dst, h.seq)) {
+            /* for_us == false here already guarantees !mesh_is_root() &&
+             * !mesh_is_standby() (for_us = mesh_at_root() for this type). */
+            uint8_t frame[MESH_MAX_FRAME];
+            uint8_t flen = mesh_build_frame(frame, MESH_TYPE_DATA_ROOTWARD, h.src,
+                                            s_route.parent_addr,
+                                            (uint8_t)(h.hops - 1), h.seq,
+                                            buf + MESH_HEADER_SIZE,
+                                            (uint8_t)(len - MESH_HEADER_SIZE));
+            if (mesh_send_frame(frame, flen)) {
+                mesh_set_pending(MESH_PEND_UP, frame, flen, h.src, h.seq,
+                                 s_route.parent_addr);
+            }
+        } else if (h.type == MESH_TYPE_DATA_NODEWARD &&
+                   !mesh_is_root() && !mesh_is_standby() &&
+                   h.src == MESH_ROOT_ADDR &&
+                   h.hops <= MESH_DEFAULT_TTL &&
+                   mesh_neighbor_find(h.last_hop) != NULL &&
+                   (len - MESH_HEADER_SIZE) == WIROC_ACK_LEN) {
+            uint8_t child = mesh_child_for(h.dst);
+            uint8_t frame[MESH_MAX_FRAME];
+            uint8_t flen;
+
+            if (child != MESH_ADDR_NONE &&
+                !mesh_dedup_check(MESH_TYPE_DATA_NODEWARD, h.src, h.dst, h.seq) &&
+                mesh_relay_frame(&h, buf + MESH_HEADER_SIZE,
+                                 (uint8_t)(len - MESH_HEADER_SIZE), frame, &flen) &&
+                mesh_send_frame(frame, flen)) {
+                mesh_set_pending(MESH_PEND_DOWN, frame, flen, h.src, h.seq, child);
+            }
         }
         return;
     }

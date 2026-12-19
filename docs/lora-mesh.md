@@ -228,14 +228,13 @@ the WiRoc host can run its own Reed-Solomon ECC over a data payload the
 hardware would otherwise have discarded. This is not new to mesh mode -- plain
 P2P already forwards an `RXERROR` frame that carries bytes the same way (see
 `receive_cb()`); mesh mode's own contribution is narrowing what actually gets
-through. Nothing about such a frame is trustworthy -- its header failed the
-same check its payload did -- so in mesh mode it is treated as data and
-nothing else:
+through. Nothing about such a frame is *cryptographically* trustworthy -- its
+header failed the same check its payload did -- so in mesh mode it is treated
+as data and nothing else:
 
-* it **feeds no state**: no neighbour table entry, no link-cost sample, no
-  liveness or cover bookkeeping, no pending ACK match, not even a dedup entry;
-* it is **never relayed**: a garbled `dst` or `hops` would inject it somewhere
-  arbitrary, and a garbled `src` would credit the wrong node;
+* it **feeds no state** beyond what drives delivery/relay below: no neighbour
+  table entry, no link-cost sample, no liveness or cover bookkeeping, no
+  pending ACK match;
 * of every mesh frame type, only a **data frame addressed to us** is delivered
   at all -- a rootward frame if we are the root node or a standby, a nodeward
   frame whose `dst` matches our address; every other type is silently dropped. The raw
@@ -260,6 +259,78 @@ produce a false match on `type`, `dst`, or both -- but that costs the host one
 failed ECC attempt at worst, which is the whole point of forwarding the frame
 in the first place. A real data frame whose `type` gets corrupted into
 something else is simply dropped -- a missed recovery, not a wrong delivery.
+
+**Relaying a frame that is not addressed to us.** Without this, ECC recovery
+only ever gets a chance on the *last* hop before the final destination -- a
+punch corrupted two or more hops out would be lost outright. So a frame that
+is not ours to deliver gets one more chance before being dropped: a cheap
+*plausibility* filter, not a cryptographic one -- no hash is computed or
+checked here, unlike the hash-backed application ACK match described under
+*MAC / link reliability*. It requires the header to look individually
+plausible and the payload length to match a known shape:
+
+* `last_hop` must be a neighbour we have actually heard from (tracked in our
+  neighbour table), not whatever an arbitrary bit flip produced;
+* `hops` must be in range (at most the hop limit, and -- for a rootward frame
+  -- more than one, since a frame with none left has nowhere further to go);
+* `src` must be sane for the direction: a valid non-root node for a rootward
+  frame (ruling out `src == root`, since the root never originates one), or
+  exactly the root for a nodeward frame (the only node `mesh_send_nodeward()`
+  ever sends one from);
+* the payload length must match one of the known WiRoc message lengths (for a
+  rootward frame) or the module's fixed 7-byte ACK length (for a nodeward
+  frame) -- see the application message-type table below.
+
+A rootward frame that passes is rebuilt toward our own parent exactly like an
+ordinary rootward relay, and a nodeward frame that passes is forwarded one hop
+down the covering child's branch exactly like an ordinary nodeward relay --
+each checked against (and recorded into) dedup first, and each arming the
+same implicit-ACK retry the CRC-passing path uses: the one deliberate
+exception to "feeds no state" above, needed so the same corrupted-but-passing
+frame is not redundantly re-relayed if retransmitted. This is a deliberate,
+accepted trade: a corrupted frame that happens to produce a plausible header
+and the right payload length can still be relayed with corrupted content, in
+exchange for giving a frame corrupted two or more hops out a chance to
+recover instead of none at all.
+
+### Application message-type dependency reference
+
+Every WiRoc application message type's code, on-air length, and (for
+punches) byte layout lives in one dedicated file pair, `wiroc_msg.h` /
+`wiroc_msg.cpp`, instead of being hard-coded at each call site -- including
+the module's own synthesized ACK frame, which gets its own `MSG_TYPE_ACK`
+type code (`0x05`) for consistency with the five WiRoc-originated types,
+rather than a bare `0x85` literal:
+
+| Type | Code | Length constant | On-air length | Table/switch (`wiroc_msg.cpp`) |
+|---|---|---|---|---|
+| Punch | `MSG_TYPE_PUNCH` (0x07) | `WIROC_PUNCH_LEN` | 14 B (hdr 1 + payload 7 + ECC 4 + hash 2) | `k_air_punch[]`, `wiroc_ack_requested()`, `wiroc_payload_length_ok()` |
+| Punch, subsecond | `MSG_TYPE_PUNCH_SUBSECOND` (0x0B) | `WIROC_PUNCH_SUBSECOND_LEN` | 15 B (1+8+4+2) | `k_air_punch_subsecond[]`, same two switches |
+| Punch, double | `MSG_TYPE_PUNCH_DOUBLE` (0x08) | `WIROC_PUNCH_DOUBLE_LEN` | 25 B (1+14+8+2) | `k_air_punch_double[]`, same two switches |
+| Punch, double subsecond | `MSG_TYPE_PUNCH_DOUBLE_SUBSECOND` (0x0C) | `WIROC_PUNCH_DOUBLE_SUBSECOND_LEN` | 27 B (1+16+8+2) | `k_air_punch_double_subsecond[]`, same two switches |
+| Status | `MSG_TYPE_STATUS` (0x0A) | `WIROC_STATUS_LEN` | 16 B (1+11+4, hash computed over bytes 1..15 directly, no trailing hash pair) | `wiroc_ack_requested()`, `wiroc_payload_length_ok()` (no table -- not interleaved) |
+| Module ACK | `MSG_TYPE_ACK` (0x05); header byte `WIROC_ACK_HEADER` = `0x80\|MSG_TYPE_ACK` = `0x85` | `WIROC_ACK_LEN` | 7 B: header + 2-byte hash x3 | `wiroc_build_ack()`, `wiroc_is_ack_shape()` |
+
+Everything in the table above lives in `wiroc_msg.h`/`wiroc_msg.cpp`. What's
+left outside it is just the call sites that *use* the module-ACK helpers:
+`mesh_rx_data_rootward()` (builds one) and `mesh_ack_matches_pending_up()`
+(matches one) in `mesh.cpp`, the CRC-failed-frame nodeward relay path in
+`mesh.cpp` (a length-only check against `WIROC_ACK_LEN`, deliberately not
+the full `wiroc_is_ack_shape()`), and `send_ack()` in `custom_at.cpp` (plain
+P2P's own auto-ACK).
+
+Checklist for changing or adding a type -- almost everything is now in
+`wiroc_msg.h`/`wiroc_msg.cpp`:
+
+1. Add/update the `MSG_TYPE_*` and its length constant in `wiroc_msg.h`.
+2. For a punch-family type: add/update its `k_air_*` interleave table in
+   `wiroc_msg.cpp`.
+3. Add/update the switch case in `wiroc_ack_requested()` and
+   `wiroc_payload_length_ok()` (both in `wiroc_msg.cpp`, next to each other).
+4. If instead the module's own ACK frame shape changes: update
+   `wiroc_build_ack()`/`wiroc_is_ack_shape()` in `wiroc_msg.cpp`, plus the
+   length-only check in `mesh.cpp`'s CRC-relay path (the one call site that
+   intentionally doesn't go through `wiroc_is_ack_shape()`).
 
 ## Wire format
 
@@ -1507,6 +1578,7 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
 | `mesh_alloc.h` / `mesh_alloc.cpp` | pure root-node address allocator (host-tested) |
 | `mesh_route.h` / `mesh_route.cpp` | pure link metric + parent selection (host-tested) |
 | `lbt.h` / `lbt.cpp` | listen-before-talk: noise-floor estimate (boot, then refreshed), adaptive threshold (the step function is host-tested) |
+| `wiroc_msg.h` / `wiroc_msg.cpp` | pure WiRoc application message types: codes, lengths, interleaving, the ACK hash and frame shape (see *Application message-type dependency reference* above) |
 | `custom_at.cpp` | AT integration (`MESH`/`ACTIVEROOT`/`STANDBYROOT`/`MESHSTATE`/`MESHTOPO`, `SEND`/`REC`) |
 | `MessageQueue.h` | `SourceAddr` carried from RX to `ATC+REC` |
 | `test/` | host `g++` unit tests for the pure modules |
