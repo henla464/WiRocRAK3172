@@ -1940,8 +1940,8 @@ bool mesh_topo_row(uint8_t index, mesh_topo_row_t *out)
                 }
                 /* A link bit with no cost behind it is not reportable: 0xFF is
                  * the "no cost recorded" sentinel, not a cost, and emitting it
-                 * puts a value outside the 1..MESH_LINK_COST_WORST range into
-                 * the host's map.  The parent re-add in mesh_apply_topology()
+                 * puts a value outside what mesh_route_link_cost() can return
+                 * into the host's map.  The parent re-add in mesh_apply_topology()
                  * is the one path that can set a bit without a cost, so drop
                  * the link rather than report a number that cannot be a cost.
                  *
@@ -2907,7 +2907,7 @@ static void mesh_reclaim_backoff(void)
  * parent and every neighbour we hear, with its link cost, so the root can
  * assemble the whole node/link graph.  The header `src` is our address, so the
  * payload is `parent(1) | count(1) | {addr<<4|cost}*` -- address (0..15) and
- * cost (1..MESH_LINK_COST_WORST=9) each fit a nibble, so one byte carries both,
+ * cost (0..6, or MESH_LINK_COST_WORST=9) each fit a nibble, so one byte carries both,
  * the same packing the 3-byte header already uses for its own fields.  The
  * count rides inside the (CRC'd) payload, not in the receive length, so a
  * corrupted receive length cannot inflate it.  Event-driven (attach, parent
@@ -3109,6 +3109,16 @@ static void mesh_rx_addr_claim(const mesh_header_t *h, const uint8_t *payload, u
 static mesh_topo_diag_t s_topo_diag;
 static bool             s_topo_diag_have;
 
+/* A cost outside what mesh_route_link_cost() can actually return -- 0..6, or
+ * exactly MESH_LINK_COST_WORST (9); 7 and 8 are gaps no well-behaved sender
+ * ever emits -- cannot have been written by one, so it means these bytes are
+ * not the sender's (a frame clobbered by the continuous-RX FIFO race). Shared
+ * by the two validity checks below so they cannot silently drift apart. */
+static bool mesh_topo_cost_valid(uint8_t c)
+{
+    return c <= 6 || c == MESH_LINK_COST_WORST;
+}
+
 static void mesh_topo_diag_capture(uint8_t src, const uint8_t *payload,
                                    uint8_t plen)
 {
@@ -3119,7 +3129,7 @@ static void mesh_topo_diag_capture(uint8_t src, const uint8_t *payload,
     if (!bad) {
         for (uint8_t i = 0; i < cnt; i++) {
             uint8_t c = payload[2 + i] & 0x0F;
-            if (c < 1 || c > MESH_LINK_COST_WORST) {
+            if (!mesh_topo_cost_valid(c)) {
                 bad = true;
                 break;
             }
@@ -3199,13 +3209,11 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
          * allocator but not for a neighbour.  The root is a neighbour like any
          * other -- and for most nodes it is the parent -- so excluding it threw
          * away the reported cost to the parent on every depth-1 node. */
-        /* A cost outside 1..MESH_LINK_COST_WORST cannot have been written by a
-         * well-behaved sender (mesh_route_link_cost() only ever returns 1..9),
-         * so it means these bytes are not the sender's -- a frame clobbered by
-         * the continuous-RX FIFO race.  break rather than continue: the
-         * corruption is trailing, so the first impossible cost marks the end of
-         * the trustworthy list; skipping would admit the pairs after it. */
-        if (c < 1 || c > MESH_LINK_COST_WORST) {
+        /* See mesh_topo_cost_valid(): an impossible cost means these bytes are
+         * not the sender's.  break rather than continue: the corruption is
+         * trailing, so the first impossible cost marks the end of the
+         * trustworthy list; skipping would admit the pairs after it. */
+        if (!mesh_topo_cost_valid(c)) {
             break;
         }
         if (a < MESH_ROOT_ADDR || a > MESH_ADDR_MAX || a == src) {

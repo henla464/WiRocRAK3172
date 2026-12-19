@@ -410,9 +410,11 @@ truth for their own address via flash (see *Recovery*).
 
 All routable nodes -- the root node, and any node holding both an address and a
 parent -- emit a **beacon** advertising
-`path cost = link_cost(self,parent) + parent.path_cost` and their hop-count (a
+`path cost = link_cost(self,parent) + 1 + parent.path_cost` (the `+1` is a flat
+per-hop charge on top of the link's own SNR-based cost, so a path is never free
+just because every link on it is excellent) and their hop-count (a
 leaf node advertises at a reduced rate -- see "Adaptive beacon" below). A
-node picks as parent the neighbour minimising `link_cost + n.path_cost`. A
+node picks as parent the neighbour minimising `link_cost + 1 + n.path_cost`. A
 neighbour already at the hop limit is never a candidate: attaching to it would put
 this node past the limit, where its rootward frames could no longer reach the root.
 
@@ -437,12 +439,13 @@ the datarate is retuned:
 
 | margin over the floor | cost |
 |---|---|
-| >= 10.0 dB, **or** SNR >= +7 dB * | 1 (good) |
-| >= 7.5 dB | 2 |
-| >= 5.0 dB | 3 |
+| >= 8.0 dB, **or** SNR >= +7 dB * | 0 (good) |
+| >= 6.0 dB | 1 |
+| >= 4.5 dB | 2 |
+| >= 3.5 dB | 3 |
 | >= 2.5 dB | 4 |
-| >= 0 dB (at the floor) | 5 |
-| >= -2.5 dB (just below it) | 6 |
+| >= 1.5 dB | 5 |
+| >= 0.5 dB | 6 |
 | below that | `MESH_LINK_COST_WORST` = **9** (avoid) |
 
 with the floor per spreading factor:
@@ -452,23 +455,24 @@ with the floor per spreading factor:
 | demod floor | -2.5 dB | -5.0 dB | -7.5 dB | -10.0 dB | treated as SF7 |
 
 \* The SX1268's SNR report was **field-observed to saturate near +7 dB**, below
-the chip's nominal ~+8 dB ceiling, so the meter's own ceiling counts as the top
-band at **every** SF -- not just at SF5 where the arithmetic alone would demand
-it. The bands sit one 2.5 dB step below the original design: field use showed
-that a 12.5 dB margin was essentially unreachable even at close range, while
-10.0 dB was confirmed achievable, so the top band moved rather than going
-unused. The jump from 6 to 9 is deliberate -- a link below the demodulation floor
-should lose to two good hops, not merely rank after them.
+the chip's nominal ~+8 dB ceiling. At every SF this mesh runs at, though, the
+margin test alone already resolves the top band before the override could ever
+matter: 8.0 dB margin added to the SF5 floor (the least negative one) is only
++5.5 dB, comfortably under the +7 dB ceiling. The clause is kept for robustness
+against a future floor or threshold change that could make it bind again, not
+because it currently decides anything. The jump from 6 to 9 is deliberate -- a
+link below the usable range should lose to two good hops, not merely rank after
+them.
 
-Since SNR cannot rank two links once both sit at the meter's ceiling, the
-per-neighbour **RSSI** is smoothed the same way and used as the **final
-tie-break**: at equal cost, hop count and SNR the stronger RSSI wins. That only
-decides an initial pick (join, parent loss) -- hysteresis already keeps an exact
-tie from moving an established parent -- and RSSI never enters the cost itself:
-above the saturation point it ranks distance, not reliability.
+The cost bands are coarse by design (down to ~1 dB wide), so two links with
+different smoothed SNR readily land in the same band. The per-neighbour
+**RSSI** is smoothed the same way and used as the **final tie-break**: at equal
+cost and hop count, the *stronger* (higher) RSSI wins. That only decides an initial pick
+(join, parent loss) -- hysteresis already keeps an exact tie from moving an
+established parent -- and RSSI never enters the cost itself.
 
 Because the metric is a summed cost, a **2-hop all-good path (cost 2) beats a weak
-direct link (cost 6)**: the node deliberately chooses the extra reliable hop.
+direct link (cost 7)**: the node deliberately chooses the extra reliable hop.
 Parent switching requires a hysteresis margin to avoid flapping, and a stale
 parent is dropped immediately -- as is one that has become ineligible by reaching
 the hop limit, which the margin does not protect. **Staleness is measured against
@@ -1617,10 +1621,10 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
   window, matching `MESH_DEDUP_SIZE`).
 * The beacon `cost` is **6 bits** -- the low 5 in the payload byte plus a 6th
   smuggled into the header `dst`, which a broadcast beacon never otherwise uses --
-  so the path cost must stay `<= 63`. With `hops <= 4` and a worst link cost of
-  `MESH_LINK_COST_WORST` (9) the ceiling is 36, which fits with headroom. The 5-bit
-  payload field alone would not: it was the arrival of the cost-9 "avoid" band that
-  forced the 6th bit.
+  so the path cost must stay `<= 63`. With `hops <= 4` and a worst per-hop charge of
+  `MESH_LINK_COST_WORST + 1` (10, the "+1 per hop" folded in) the ceiling is 40,
+  which fits with headroom. The 5-bit payload field alone would not: it was the
+  arrival of the cost-9 "avoid" band that forced the 6th bit.
 * The beacon epoch is 3 bits, so a root-node reboot that is a multiple of 8 while a
   node was deaf is caught by the `ADDR_TABLE` bitmap miss (the node sees its bit clear
   for `MESH_TABLE_MISS_LIMIT` floods and re-joins), not by a periodic claim.

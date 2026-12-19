@@ -18,26 +18,34 @@ static int16_t mesh_route_snr_floor_x10(uint8_t sf)
     }
 }
 
-/* Cost = f(margin over the SF's demod floor), in 2.5 dB steps. */
+/* Cost = f(margin over the SF's demod floor).  Field-retuned bands: the top
+ * band now starts at 8.0 dB margin (was 10.0), and everything from there down
+ * to 0.5 dB margin is split into six closer (mostly 1.0 dB) steps instead of
+ * five 2.5 dB ones, so the metric actually distinguishes "good" from
+ * "usable" instead of lumping a wide SNR range into one band.  Below 0.5 dB
+ * margin is WORST -- a narrower "still usable" range than before (which
+ * extended to -2.5 dB), so a link at or just below the floor now loses to an
+ * extra hop rather than still ranking as a plain, costed link.
+ *
+ * The `snr_x10 >= 70` override (the SX126x's observed ~+7 dB SNR-meter
+ * ceiling) is kept from the original design but is now provably redundant at
+ * every SF this mesh runs at: the top band's margin threshold (8.0 dB) added
+ * to the lowest floor here (SF5, -2.5 dB) is only +5.5 dB, already below the
+ * meter's ceiling, so the margin test alone always resolves the top band
+ * first.  Left in for robustness against a future floor/threshold change
+ * that could make it bind again. */
 uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf)
 {
     int32_t margin = (int32_t)snr_x10 - (int32_t)mesh_route_snr_floor_x10(sf);
 
-    /* Shifted down one 2.5 dB step from the original "classic" bands: field
-     * use showed cost 1 (originally >= 12.5 dB margin) essentially
-     * unreachable in practice even up close, while cost 2 (>= 10.0 dB) was
-     * confirmed achievable -- so that becomes the new top band instead.  The
-     * SX126x SNR report was field-observed to saturate near +7 dB, lower
-     * than the chip's nominal ~+8 dB ceiling; at SF5 (floor -2.5 dB) the
-     * 10.0 dB margin of the (new) top band is close to that observed
-     * ceiling, so the meter's ceiling itself also counts as the top band. */
-    if (margin >= 100 || snr_x10 >= 70) return 1;  /* >= 10.0 dB margin */
-    if (margin >= 75)  return 2;                   /* >=  7.5 dB margin */
-    if (margin >= 50)  return 3;                   /* >=  5.0 dB margin */
+    if (margin >= 80 || snr_x10 >= 70) return 0;  /* >= 8.0 dB margin (good) */
+    if (margin >= 60)  return 1;                   /* >=  6.0 dB margin */
+    if (margin >= 45)  return 2;                   /* >=  4.5 dB margin */
+    if (margin >= 35)  return 3;                   /* >=  3.5 dB margin */
     if (margin >= 25)  return 4;                   /* >=  2.5 dB margin */
-    if (margin >= 0)   return 5;                   /* at the floor      */
-    if (margin >= -25) return 6;                   /* just below floor  */
-    return MESH_LINK_COST_WORST;                   /* well below floor: avoid */
+    if (margin >= 15)  return 5;                   /* >=  1.5 dB margin */
+    if (margin >= 5)   return 6;                    /* >=  0.5 dB margin */
+    return MESH_LINK_COST_WORST;                   /* below 0.5 dB margin: avoid */
 }
 
 static void mesh_route_clear(mesh_route_t *r)
@@ -74,15 +82,17 @@ void mesh_route_select(const mesh_route_neighbor_t *n, uint8_t count,
         if (!mesh_parent_eligible(c, self_addr)) {
             continue;
         }
-        total = (uint8_t)(c->link_cost + c->cost);
+        /* +1 per hop: this link's own contribution to the path is its SNR
+         * cost plus a flat hop charge, on top of whatever the neighbour
+         * itself already advertises (which already carries one +1 for each
+         * of its own hops to the root). */
+        total = (uint8_t)(c->link_cost + 1 + c->cost);
         if (best == NULL ||
             total < best_total ||
             (total == best_total && c->hops < best->hops) ||
+            /* Final tie-break, equal cost and hops: stronger (higher) RSSI wins. */
             (total == best_total && c->hops == best->hops &&
-             (c->snr_x10 > best->snr_x10 ||
-              /* At the SNR meter's ceiling the top links all report the same
-               * value; there RSSI is the only thing left to rank them by. */
-              (c->snr_x10 == best->snr_x10 && c->rssi > best->rssi)))) {
+             c->rssi > best->rssi)) {
             best = c;
             best_total = total;
         }
@@ -99,7 +109,7 @@ void mesh_route_select(const mesh_route_neighbor_t *n, uint8_t count,
                 /* An ineligible current parent is left at 0xFF so the
                  * hysteresis below cannot keep us attached to it. */
                 if (mesh_parent_eligible(&n[i], self_addr)) {
-                    cur_total = (uint8_t)(n[i].link_cost + n[i].cost);
+                    cur_total = (uint8_t)(n[i].link_cost + 1 + n[i].cost);
                     cur_n     = &n[i];
                 }
                 break;
@@ -122,6 +132,6 @@ void mesh_route_select(const mesh_route_neighbor_t *n, uint8_t count,
 
     out->parent_addr = best->addr;
     out->parent_cost = best->cost;
-    out->self_cost   = (uint8_t)(best->link_cost + best->cost);
+    out->self_cost   = (uint8_t)(best->link_cost + 1 + best->cost);
     out->self_hops   = (uint8_t)(best->hops + 1);   /* <= the hop limit, by eligibility */
 }

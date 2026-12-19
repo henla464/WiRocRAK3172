@@ -295,9 +295,10 @@ bool    mesh_topo_row(uint8_t index, mesh_topo_row_t *out);
 
 /* A topology frame that failed to parse cleanly, captured for
  * ATC+MESHTOPODIAG?.  The received length (`plen`) disagrees with the
- * in-payload neighbour count (`count`), or a link cost sits outside
- * 1..MESH_LINK_COST_WORST -- neither of which a well-behaved sender can
- * produce, so the length or bytes arrived corrupted.  `payload` holds the raw
+ * in-payload neighbour count (`count`), or a link cost sits outside what
+ * mesh_route_link_cost() can return (0..6, or MESH_LINK_COST_WORST) -- neither
+ * of which a well-behaved sender can produce, so the length or bytes arrived
+ * corrupted.  `payload` holds the raw
  * received bytes (`payload_len` of them).  `rssi`/`snr` are this frame's own
  * radio metrics and `gap_ms` is how long since the previous frame of any
  * type -- together they let the host tell weak-signal noise apart from two
