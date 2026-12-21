@@ -838,7 +838,7 @@ realistically fill, since the shortest mesh frame's airtime at this datarate is
 tens of milliseconds and the drain runs within one.
 
 Two things follow from this that are worth knowing. The cost is ~1 ms of extra
-receive latency, which is nothing against a 500 ms link-ACK floor. And the root
+receive latency, which is nothing against a 400 ms link-ACK floor. And the root
 node's application ACK -- which runs `psend()` with no LBT gate -- now goes
 out from the main loop rather than from inside the receive interrupt, as the
 plain-P2P punch auto-ACK already did.
@@ -868,8 +868,8 @@ single hop makes negligible. This trades the per-hop `LINK_ACK` frames for relyi
 app ACK.
 
 The timeout is **derived from the datarate**: it is
-`~2x` the airtime of the frame being sent plus one timer tick, floored at 500 ms
-(reported as `ackms` by `ATC+MESHSTATE?`).
+`~2x` the airtime of the frame being sent plus `MESH_LINK_ACK_MARGIN_MS`, floored
+at `MESH_LINK_ACK_MIN_MS` (400 ms) (reported as `ackms` by `ATC+MESHSTATE?`).
 
 **The application ACK retires the hop ACK.** A `DATA_NODEWARD` addressed to this
 node that carries the application ACK for the punch currently in its rootward
@@ -1202,6 +1202,8 @@ All intervals live in `mesh.h` and can be adjusted without touching logic:
 | `MESH_MONITOR_TIMEOUT_MS` | 450000 | depth >= 2 node: no parent aggregate for this long -> re-claim (1.5x `MESH_ALIVE_INTERVAL_MS`; must stay under `MESH_EVICT_MS`) |
 | `MESH_RECOVER_MS` | 10000 | root-node post-boot recovery window |
 | `MESH_LINK_RETRIES` | 1 | link retransmits (timeout is derived, see MAC) |
+| `MESH_LINK_ACK_MARGIN_MS` | 100 | implicit-ACK timeout margin on top of `2x` a frame's own airtime; independent of `MESH_TIMER_PERIOD_MS` |
+| `MESH_LINK_ACK_MIN_MS` | 400 | floor on that implicit-ACK timeout, so a very fast datarate still leaves the next hop room to reply |
 | `MESH_TX_BACKOFF_MIN_MS` / `MESH_TX_BACKOFF_MAX_MS` | 40 / 1280 | queued-frame backoff after a refused send (window bounds, doubles per attempt; the delay waited is drawn from the window's upper half, so 20-40 ms at first) |
 | `MESH_TX_FAST_MS` / `MESH_TX_FAST_JITTER_MS` | 10 / 30 | fast drain delay for a point-to-point frame (base + random jitter) before it is sent, instead of waiting for the 200 ms housekeeping tick |
 | `MESH_DEFAULT_TTL` | 4 | max hops: frame TTL, and the tree depth a node will attach at |
@@ -1299,19 +1301,23 @@ diverge there -- it is not a rounding artifact.)
 
 **Effective per-hop ACK timeout (`ackms`).** `ATC+MESHSTATE?` reports
 `mesh_link_ack_timeout_for()`'s result for a representative 35-byte frame
-(`MESH_HEADER_SIZE + 32`) -- `~2x` that frame's airtime plus one
-`MESH_TIMER_PERIOD_MS` tick, floored at 500 ms (see *MAC / link reliability*):
+(`MESH_HEADER_SIZE + 32`) -- `~2x` that frame's airtime plus
+`MESH_LINK_ACK_MARGIN_MS` (100 ms -- covers the next hop's own fast-forward
+dispatch delay, `MESH_TX_FAST_MS` + `MESH_TX_FAST_JITTER_MS`, plus radio/ISR
+turnaround slack; deliberately independent of the `MESH_TIMER_PERIOD_MS`
+housekeeping tick), floored at `MESH_LINK_ACK_MIN_MS` (400 ms) (see *MAC /
+link reliability*):
 
 | | SF5 | SF6 | SF7 | SF8 |
 |---|---|---|---|---|
-| 31.25 kHz | **500 ms** (floored) | 558 ms | 816 ms | 1348 ms |
-| 10.4 kHz | 798 ms | 1272 ms | -- | -- |
+| 31.25 kHz | **400 ms** (floored) | 458 ms | 716 ms | 1248 ms |
+| 10.4 kHz | 696 ms | 1170 ms | -- | -- |
 
 This is a representative figure, not a single value applied everywhere: the
 real per-hop timeout is computed per frame from that frame's own length, so a
 short control frame (a 4-byte `LINK_ACK` or `BEACON`) gets a noticeably
 shorter window than 35 bytes implies -- e.g. at 31.25 kHz/SF8 a 4-byte frame's
-raw timeout is `2x246 + 200 = 692 ms`, well under the 1348 ms above.
+raw timeout is `2x246 + 100 = 592 ms`, well under the 1248 ms above.
 
 Two structural facts matter: the **fixed per-frame cost** (preamble + header symbols
 = 12.25 symbols) is large -- at SF7 a 4-byte ACK spends ~40% of its airtime on the
@@ -1561,7 +1567,7 @@ The result is a **practical upper bound**:
 
 Like the tables above these are **punches per minute** for a single closed-loop flow
 (the host sends the next punch only after the previous ACK). The per-hop term is a
-**mean**: a hop that is retried (implicit-ACK timeout `2*airtime + 200 ms`, up to
+**mean**: a hop that is retried (implicit-ACK timeout `2*airtime + 100 ms`, up to
 `MESH_LINK_RETRIES` times) adds more, and a refused send (randomised
 backoff drawn from a doubling window, 20-40 ms at first) adds more again. The
 channel is also shared: per-node backoff serializes competitors,

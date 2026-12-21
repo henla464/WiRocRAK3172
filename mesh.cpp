@@ -1001,12 +1001,13 @@ static uint32_t mesh_frame_airtime_ms(uint8_t len)
     return (uint32_t)(((uint64_t)(n_total + n_payload) * tsym_ns) / 1000000ull + 1u);
 }
 
-/* Implicit-ACK wait for a frame of `len` bytes: ~2x its airtime plus a tick,
- * floored so very fast datarates still leave room for a reply. */
+/* Implicit-ACK wait for a frame of `len` bytes: ~2x its airtime plus
+ * MESH_LINK_ACK_MARGIN_MS, floored so very fast datarates still leave room
+ * for a reply. */
 static uint32_t mesh_link_ack_timeout_for(uint8_t len)
 {
-    uint32_t t = 2 * mesh_frame_airtime_ms(len) + MESH_TIMER_PERIOD_MS;
-    return (t < 500u) ? 500u : t;
+    uint32_t t = 2 * mesh_frame_airtime_ms(len) + MESH_LINK_ACK_MARGIN_MS;
+    return (t < MESH_LINK_ACK_MIN_MS) ? MESH_LINK_ACK_MIN_MS : t;
 }
 
 uint32_t mesh_get_link_ack_timeout_ms(void)

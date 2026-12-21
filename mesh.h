@@ -220,6 +220,16 @@ bool    mesh_send_rootward(const uint8_t *payload, uint8_t len);
 /* --- M4 MAC / link reliability ------------------------------------------- */
 #define MESH_LINK_RETRIES        1      /* retransmits before giving up       */
 
+/* Implicit-ACK wait margin, on top of 2x the frame's own airtime: covers the
+ * next hop's own fast-forward dispatch delay (MESH_TX_FAST_MS +
+ * MESH_TX_FAST_JITTER_MS, up to 40 ms below) plus radio/ISR turnaround slack
+ * -- not the MESH_TIMER_PERIOD_MS housekeeping tick, which this is
+ * deliberately independent of. */
+#define MESH_LINK_ACK_MARGIN_MS  100
+/* Floor on the implicit-ACK wait so a very fast datarate still leaves the
+ * next hop room to actually reply. */
+#define MESH_LINK_ACK_MIN_MS     400
+
 /* Channel access: no CAD (a blocking CAD inside psend would blow the host's
  * reply window); listen before talk is the RSSI check in lbt.h instead.  When
  * that check says busy -- or the radio refuses the frame -- a *queued* frame is
