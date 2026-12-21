@@ -53,6 +53,11 @@ typedef struct {
  * 0/1/2/3/4/5/6, worse than that -> cost 9 (see MESH_LINK_COST_WORST). */
 uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf);
 
+/* The LoRa demodulation floor (0.1 dB units) for spreading factor `sf` --
+ * the reference mesh_route_link_cost() computes its margin against. Exposed
+ * so a host can see the actual threshold behind a reported link cost. */
+int16_t mesh_route_snr_floor_x10(uint8_t sf);
+
 /* Pick the parent from `count` neighbours, honouring `hysteresis` against the
  * current route `cur` (which may have `parent_addr == 0`).  `self_addr` is
  * never chosen.  The result is written to `out`.  Ties on total cost are

@@ -3688,6 +3688,18 @@ uint8_t mesh_get_path_cost(void)
     return s_route.self_cost;
 }
 
+int16_t mesh_get_demod_floor_x10(void)
+{
+    return mesh_route_snr_floor_x10(s_sf);
+}
+
+int16_t mesh_get_parent_snr_x10(void)
+{
+    const mesh_route_neighbor_t *p = mesh_neighbor_find(s_route.parent_addr);
+
+    return (p != NULL) ? p->snr_x10 : 0;
+}
+
 static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
                            int8_t snr, bool crc_ok)
 {

@@ -95,7 +95,7 @@ one field without resending the whole P2P config.)
 `ATC+MESHSTATE=?` returns
 
 ```
-MESHSTATE=<enabled>:<is root>:<own addr>:<txq>:<state>:<alloc>:<alloc ver>:<parent addr>:<hops>:<path cost>:<neighbour-count>:<epoch>:<overhead%>:<ackms>:<standby>:<tx ok>:<tx busy>:<tx assign>:<rx any>:<rx assign>:<adopt>:<tx host>:<rx downlink>:<last type>:<btaddr>:<unk type>:<unk src>:<unk plen>:<unk btaddr>:<unk last_hop>:<unk rssi>:<unk snr>:<unk age ms>
+MESHSTATE=<enabled>:<is root>:<own addr>:<txq>:<state>:<alloc>:<alloc ver>:<parent addr>:<hops>:<path cost>:<demod floor x10>:<parent snr x10>:<neighbour-count>:<epoch>:<overhead%>:<ackms>:<standby>:<tx ok>:<tx busy>:<tx assign>:<rx any>:<rx assign>:<adopt>:<tx host>:<rx downlink>:<last type>:<btaddr>:<unk type>:<unk src>:<unk plen>:<unk btaddr>:<unk last_hop>:<unk rssi>:<unk snr>:<unk age ms>
 ```
 
 with fields:
@@ -113,6 +113,12 @@ with fields:
   version says that is why, rather than looking like a bug.
 * `<parent addr>` -- current next hop (`0`=none).
 * `<hops>` / `<path cost>` -- route to the root node.
+* `<demod floor x10>` -- LoRa demodulation floor for the active spreading factor,
+  0.1 dB units (negative) -- the reference `<parent snr x10>` is a margin over
+  (see `mesh_route_link_cost()`, *Routing and the link-quality metric*).
+* `<parent snr x10>` -- smoothed SNR of the link to the current parent, 0.1 dB
+  units -- the value `<path cost>` was last computed from; `0` when there is no
+  parent.
 * `<neighbour-count>` -- live neighbour count.
 * `<epoch>` -- root node's **boot number** (a counter the root node increments on
   every boot; only its low 3 bits are advertised, see *Recovery*) as last seen by this node.

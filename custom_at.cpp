@@ -417,7 +417,7 @@ int meshnodedeviceid_handler(SERIAL_PORT port, char *cmd, stParam *param)
 /**
  * @brief Get mesh state. Usage: ATC+MESHSTATE=?
  *        Returns
- *        '<enabled>:<is root>:<own addr>:<txq>:<state>:<alloc>:<alloc ver>:<parent addr>:<hops>:<path cost>:<neighbour-count>:<epoch>:<overhead%>:<ackms>:<standby>'
+ *        '<enabled>:<is root>:<own addr>:<txq>:<state>:<alloc>:<alloc ver>:<parent addr>:<hops>:<path cost>:<demod floor x10>:<parent snr x10>:<neighbour-count>:<epoch>:<overhead%>:<ackms>:<standby>'
  *        with fields:
  *          - <enabled>          1 when mesh mode is on
  *          - <is root>        1 on the gateway
@@ -433,6 +433,12 @@ int meshnodedeviceid_handler(SERIAL_PORT port, char *cmd, stParam *param)
  *                               just landing on different sides of one
  *          - <parent addr>      current parent address (0 = none)
  *          - <hops>/<path cost> route to the root
+ *          - <demod floor x10>  LoRa demodulation floor for the active spreading
+ *                               factor, 0.1 dB units (negative) -- the reference
+ *                               <parent snr x10> is a margin over, see mesh_route_link_cost()
+ *          - <parent snr x10>   smoothed SNR of the link to the current parent, 0.1 dB
+ *                               units -- the value <path cost> was last computed from;
+ *                               0 when there is no parent
  *          - <neighbour-count>  live neighbour count
  *          - <epoch>            root's boot number (incremented on every boot; only
  *                               its low 3 bits ride the beacon) as last seen by this node
@@ -453,7 +459,7 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
 		uint8_t device_id[MESH_NODE_DEVICE_ID_LEN];
 		mesh_get_counters(&c);
 		mesh_get_node_device_id(device_id);
-		atcmd_printf("%s=%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:", cmd,
+		atcmd_printf("%s=%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:", cmd,
 					 mesh_is_enabled() ? 1 : 0,
 					 mesh_is_root() ? 1 : 0,
 					 mesh_get_address(),
@@ -464,6 +470,8 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
 					 mesh_get_parent(),
 					 mesh_get_hops(),
 					 mesh_get_path_cost(),
+					 (int)mesh_get_demod_floor_x10(),
+					 (int)mesh_get_parent_snr_x10(),
 					 mesh_get_neighbor_count(),
 					 mesh_get_epoch(),
 					 mesh_get_overhead_pct(),

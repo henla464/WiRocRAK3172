@@ -7,7 +7,7 @@
 
 /* LoRa demodulation floor (0.1 dB units) per spreading factor.  These are the
  * SNRs at which the PHY still decodes; the bandwidth does not change them. */
-static int16_t mesh_route_snr_floor_x10(uint8_t sf)
+int16_t mesh_route_snr_floor_x10(uint8_t sf)
 {
     switch (sf) {
     case 5:  return -25;    /* -2.5 dB  */

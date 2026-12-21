@@ -223,6 +223,15 @@ uint8_t mesh_get_hops(void);            /* hop-count to the root            */
 uint8_t mesh_get_path_cost(void);       /* cost to the root                 */
 uint8_t mesh_get_neighbor_count(void);  /* live neighbours                    */
 
+/* The demodulation floor (0.1 dB units) for the currently active spreading
+ * factor -- the reference the parent-link SNR below is a margin over. */
+int16_t mesh_get_demod_floor_x10(void);
+
+/* Smoothed SNR (0.1 dB units) of the link to the current parent -- the same
+ * value mesh_route_link_cost() was last called with to produce the cost
+ * reported above. 0 when there is no parent or no matching neighbour entry. */
+int16_t mesh_get_parent_snr_x10(void);
+
 /* Running control-plane share of the transmitted airtime since enable, in
  * percent (0..100).  Diagnostic for the narrowband (31.25 kHz) 10% budget. */
 uint16_t mesh_get_overhead_pct(void);
