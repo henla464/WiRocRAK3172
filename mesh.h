@@ -320,6 +320,7 @@ uint32_t mesh_get_link_ack_timeout_ms(void);
 /* --- M6 topology map ---------------------------------------------------- */
 #define MESH_TOPO_INTERVAL_MS   300000  /* topology-report backstop period     */
 #define MESH_TOPO_HOLD_MS       900000  /* drop a node's map row when this old */
+#define MESH_TOPO_FORCE_NOTIFY_MS  20000 /* IRQ on every TOPOLOGY after a mesh-wide trigger, sent or received */
 #define MESH_TOPO_MAX_NEIGH     MESH_NEIGHBOR_MAX
 
 /* One row of the topology map: a node, its reported parent, the neighbours

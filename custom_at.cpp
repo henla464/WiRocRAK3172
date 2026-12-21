@@ -535,11 +535,14 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
  *        after MESH_TOPO_HOLD_MS; the reports are best-effort, refreshed
  *        event-driven and by a slow backstop.
  *
- *        LORA_IRQ also goes HIGH when a tree-edge or link-membership change
- *        lands in this map (not on every report -- same-neighbour cost
- *        drift alone does not assert it), so the host can wait for the pin
- *        instead of polling.  Reading this command clears that condition
- *        (though the pin stays HIGH if a host message is still queued too).
+ *        LORA_IRQ also goes HIGH when a tree-edge, link-membership, or
+ *        reported-cost change lands in this map, so the host can wait for
+ *        the pin instead of polling.  Reading this command clears that
+ *        condition (though the pin stays HIGH if a host message is still
+ *        queued too).  For MESH_TOPO_FORCE_NOTIFY_MS (20 s) after a
+ *        mesh-wide topology trigger (ATC+MESHTOPOSEND=meshwide), sent or
+ *        received, it asserts on every incoming report regardless of
+ *        whether anything changed, so the refresh is visibly confirmed.
  */
 int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param)
 {
@@ -656,7 +659,10 @@ int meshclaim_handler(SERIAL_PORT port, char *cmd, stParam *param)
  *        AT_PARAM_ERROR when not applicable: this node is root/standby, has
  *        no parent yet, or mesh is not running.
  *        With =meshwide, every other attached node is asked to do the same
- *        (flooded; see MESH_TYPE_TRIGGER).
+ *        (flooded; see MESH_TYPE_TRIGGER), and every node -- including this
+ *        one -- asserts LORA_IRQ on every TOPOLOGY report it absorbs for the
+ *        next MESH_TOPO_FORCE_NOTIFY_MS, so the refresh is visibly confirmed
+ *        on ATC+MESHTOPO even where nothing actually changed.
  *        Usage: ATC+MESHTOPOSEND / ATC+MESHTOPOSEND=meshwide
  */
 int meshtoposend_handler(SERIAL_PORT port, char *cmd, stParam *param)

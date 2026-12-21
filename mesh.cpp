@@ -313,6 +313,16 @@ static uint8_t  s_topo_cost[MESH_ADDR_MAX + 1][MESH_ADDR_MAX + 1]; /* link cost 
 static bool     s_topo_due;
 static uint32_t s_topo_next_ms;
 
+/* While now < this deadline, mesh_apply_topology() asserts the host IRQ on
+ * every absorbed TOPOLOGY report, not just a changed one -- armed for
+ * MESH_TOPO_FORCE_NOTIFY_MS from a mesh-wide topology trigger (sent or
+ * received; see mesh_apply_trigger_mask()), so the host watching for the
+ * refresh it asked for sees the reports actually arrive, even from a
+ * neighbour whose membership/cost happens not to have changed. 0 = not
+ * armed (millis() is never behind 0, so the deadline check is false by
+ * default). */
+static uint32_t s_topo_force_notify_until_ms;
+
 /* --- M7: standby root (silent shadow root) --------------------------- */
 /* A standby transmits nothing (single silence gate in mesh_tx_radio_send).  It
  * otherwise mirrors the root: it shadows the address <-> device-id map and
@@ -479,6 +489,7 @@ static void mesh_state_clear(void)
     memset(s_topo_cost, MESH_TOPO_NO_LINK, sizeof(s_topo_cost));
     s_topo_due        = false;
     s_topo_next_ms    = 0;
+    s_topo_force_notify_until_ms = 0;
 
     /* M7 standby state.  s_root_alive_ms starts at the boot reference so the
      * backstop also fires for a standby that boots into a dead network. */
@@ -3022,7 +3033,13 @@ static void mesh_apply_trigger_mask(uint8_t mask)
 {
     if (mask & MESH_TRIGGER_BEACON)   { (void)mesh_request_beacon(); }
     if (mask & MESH_TRIGGER_CLAIM)    { (void)mesh_request_claim(); }
-    if (mask & MESH_TRIGGER_TOPOLOGY) { (void)mesh_request_topology_report(); }
+    if (mask & MESH_TRIGGER_TOPOLOGY) {
+        (void)mesh_request_topology_report();
+        /* Unconditional, even on a role that cannot send a report itself
+         * (root/standby): this is the node most likely to be the one a host
+         * is actually watching for the refresh it asked for. */
+        s_topo_force_notify_until_ms = millis() + MESH_TOPO_FORCE_NOTIFY_MS;
+    }
 }
 
 bool mesh_request_all(uint8_t mask)
@@ -3271,6 +3288,7 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
 {
     uint8_t  n;
     uint16_t old_link;
+    uint8_t  old_cost[MESH_ADDR_MAX + 1];
 
     mesh_topo_diag_capture(src, payload, plen);
     if (src < MESH_FIRST_NONROOT_ADDR || src > MESH_ADDR_MAX || plen < 2) {
@@ -3278,6 +3296,7 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     }
     mesh_topo_note_parent(src, payload[0]);
     old_link = s_topo_link[src];
+    memcpy(old_cost, s_topo_cost[src], sizeof(old_cost));
     s_topo_link[src] = 0;
     memset(s_topo_cost[src], MESH_TOPO_NO_LINK, sizeof(s_topo_cost[src]));
 
@@ -3326,10 +3345,18 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
         s_topo_parent[src] <= MESH_ADDR_MAX) {
         s_topo_link[src] |= (uint16_t)(1u << s_topo_parent[src]);
     }
-    /* ponytail: dirty on membership change only, not a same-neighbour cost
-     * drift -- every periodic report nudges cost with SNR, which would
-     * otherwise keep the host IRQ asserted almost continuously. */
-    if (s_topo_link[src] != old_link) {
+    /* Dirty on membership change or a reported cost change -- a TOPOLOGY
+     * report is itself only sent on a membership change or a slow backstop
+     * (see mesh_rx_beacon()'s s_topo_due), never on cost drift alone, so
+     * this cannot flap on every report the way it would if costs were
+     * compared on the sender's own much more frequent per-frame samples.
+     * Also dirty, unconditionally, for MESH_TOPO_FORCE_NOTIFY_MS after a
+     * mesh-wide topology trigger (see mesh_apply_trigger_mask()) -- a host
+     * that just asked every node to report wants to see the reports actually
+     * arrive, including ones whose content happens not to have changed. */
+    if (s_topo_link[src] != old_link ||
+        memcmp(old_cost, s_topo_cost[src], sizeof(old_cost)) != 0 ||
+        (int32_t)(millis() - s_topo_force_notify_until_ms) < 0) {
         mesh_topo_notify_host();
     }
 }
