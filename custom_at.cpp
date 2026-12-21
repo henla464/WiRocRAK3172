@@ -29,6 +29,9 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshtopodiag_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshackdiag_handler(SERIAL_PORT port, char *cmd, stParam *param);
+int meshclaim_handler(SERIAL_PORT port, char *cmd, stParam *param);
+int meshtoposend_handler(SERIAL_PORT port, char *cmd, stParam *param);
+int meshbeacon_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int meshnodedeviceid_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int lbt_handler(SERIAL_PORT port, char *cmd, stParam *param);
 void send_cb(void);
@@ -39,6 +42,24 @@ static bool init_one_shot_timers(void);
 static void p2p_printf_hex(uint8_t *pdata, uint16_t len);
 
 unsigned long start_send;
+
+/* Case-insensitive match against a fixed AT parameter keyword (e.g.
+ * "meshwide"), without depending on strcasecmp()'s availability on this
+ * toolchain. */
+static bool at_param_is(const char *arg, const char *keyword)
+{
+    while (*arg && *keyword)
+    {
+        char a = *arg++, k = *keyword++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (k >= 'A' && k <= 'Z') k = (char)(k - 'A' + 'a');
+        if (a != k)
+        {
+            return false;
+        }
+    }
+    return *arg == *keyword;    /* both exhausted at the same time */
+}
 
 /* A config write stops reception and re-applies the radio settings, which also
  * aborts any transmission in flight -- the auto-ACK can start from the RX
@@ -144,6 +165,18 @@ bool init_mesh_at(void)
 								(char *)"Set the 6-byte mesh node device id (12 hex chars). Usage: ATC+MESHNODEDEVICEID=<12 hex> / ATC+MESHNODEDEVICEID=?",
 								(char *)"MESHNODEDEVICEID", meshnodedeviceid_handler,
 								RAK_ATCMD_PERM_READ | RAK_ATCMD_PERM_WRITE);
+	ok &= api.system.atMode.add((char *)"MESHCLAIM",
+								(char *)"Force an immediate address claim (or join request, if not yet addressed) instead of waiting for the normal schedule. =meshwide also asks every other attached node to do the same. Usage: ATC+MESHCLAIM[=meshwide]",
+								(char *)"MESHCLAIM", meshclaim_handler,
+								RAK_ATCMD_PERM_WRITE);
+	ok &= api.system.atMode.add((char *)"MESHTOPOSEND",
+								(char *)"Force an immediate topology report instead of waiting for the next event or the slow backstop. =meshwide also asks every other attached node to do the same. Usage: ATC+MESHTOPOSEND[=meshwide]",
+								(char *)"MESHTOPOSEND", meshtoposend_handler,
+								RAK_ATCMD_PERM_WRITE);
+	ok &= api.system.atMode.add((char *)"MESHBEACON",
+								(char *)"Force an immediate beacon instead of waiting for the adaptive schedule. =meshwide also asks every other attached node to do the same. Usage: ATC+MESHBEACON[=meshwide]",
+								(char *)"MESHBEACON", meshbeacon_handler,
+								RAK_ATCMD_PERM_WRITE);
 	ok &= api.system.atMode.add((char *)"LBT",
 								(char *)"Listen-before-talk RSSI threshold in dBm (negative); the channel is busy when the sampled RSSI is above it. 0 selects the adaptive threshold, which starts from the measured noise floor. The optional second value sets how close it may come to that floor. Usage: ATC+LBT=<dBm|0>[:<delta_min dB>] / ATC+LBT=? reports <threshold>:<instantaneous RSSI>:<noise floor>:<min delta>",
 								(char *)"LBT", lbt_handler,
@@ -583,6 +616,73 @@ int meshackdiag_handler(SERIAL_PORT port, char *cmd, stParam *param)
 		}
 		atcmd_printf("\r\n");
 		return AT_NO_STATUS;
+	}
+	return AT_PARAM_ERROR;
+}
+
+/**
+ * @brief Force an immediate address claim (already addressed) or join
+ *        request (not yet addressed), instead of waiting for the normal
+ *        event/backstop schedule. AT_PARAM_ERROR when not applicable: this
+ *        node is root/standby, or mesh is not running.
+ *        With =meshwide, every other attached node is asked to do the same
+ *        (flooded; see MESH_TYPE_TRIGGER).
+ *        Usage: ATC+MESHCLAIM / ATC+MESHCLAIM=meshwide
+ */
+int meshclaim_handler(SERIAL_PORT port, char *cmd, stParam *param)
+{
+	if (param->argc == 0)
+	{
+		return mesh_request_claim() ? AT_OK : AT_PARAM_ERROR;
+	}
+	if (param->argc == 1 && at_param_is(param->argv[0], "meshwide"))
+	{
+		return mesh_request_all(MESH_TRIGGER_CLAIM) ? AT_OK : AT_PARAM_ERROR;
+	}
+	return AT_PARAM_ERROR;
+}
+
+/**
+ * @brief Force an immediate topology report, instead of waiting for the
+ *        next attach/parent-change event or the slow backstop.
+ *        AT_PARAM_ERROR when not applicable: this node is root/standby, has
+ *        no parent yet, or mesh is not running.
+ *        With =meshwide, every other attached node is asked to do the same
+ *        (flooded; see MESH_TYPE_TRIGGER).
+ *        Usage: ATC+MESHTOPOSEND / ATC+MESHTOPOSEND=meshwide
+ */
+int meshtoposend_handler(SERIAL_PORT port, char *cmd, stParam *param)
+{
+	if (param->argc == 0)
+	{
+		return mesh_request_topology_report() ? AT_OK : AT_PARAM_ERROR;
+	}
+	if (param->argc == 1 && at_param_is(param->argv[0], "meshwide"))
+	{
+		return mesh_request_all(MESH_TRIGGER_TOPOLOGY) ? AT_OK : AT_PARAM_ERROR;
+	}
+	return AT_PARAM_ERROR;
+}
+
+/**
+ * @brief Force an immediate beacon, instead of waiting for the adaptive
+ *        schedule (which can back off as far as MESH_BEACON_MAX_MS). Valid
+ *        on the root too. AT_PARAM_ERROR when not applicable: standby
+ *        (never beacons), a non-root node with no address/parent yet, or
+ *        mesh is not running.
+ *        With =meshwide, every other attached node is asked to do the same
+ *        (flooded; see MESH_TYPE_TRIGGER).
+ *        Usage: ATC+MESHBEACON / ATC+MESHBEACON=meshwide
+ */
+int meshbeacon_handler(SERIAL_PORT port, char *cmd, stParam *param)
+{
+	if (param->argc == 0)
+	{
+		return mesh_request_beacon() ? AT_OK : AT_PARAM_ERROR;
+	}
+	if (param->argc == 1 && at_param_is(param->argv[0], "meshwide"))
+	{
+		return mesh_request_all(MESH_TRIGGER_BEACON) ? AT_OK : AT_PARAM_ERROR;
 	}
 	return AT_PARAM_ERROR;
 }

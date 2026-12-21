@@ -166,6 +166,38 @@ mesh_state_t mesh_get_state(void);
  * node is still joining or has lost its parent. */
 bool    mesh_is_attached(void);
 
+/* Host-triggered: force an immediate address claim (already addressed) or
+ * join request (not yet addressed) instead of waiting for the normal
+ * event/backstop schedule. False when not applicable: root, standby, or
+ * mesh not running. */
+bool    mesh_request_claim(void);
+
+/* Host-triggered: force an immediate topology report instead of waiting for
+ * the next attach/parent-change event or the slow backstop. False when not
+ * applicable: root, standby, no parent yet, or mesh not running. */
+bool    mesh_request_topology_report(void);
+
+/* Host-triggered: force an immediate beacon instead of waiting for the
+ * adaptive schedule (which can be backed off as far as MESH_BEACON_MAX_MS).
+ * Valid on the root too (it beacons every round). False when not
+ * applicable: standby (never beacons), a non-root node with no
+ * address/parent yet, or mesh not running. */
+bool    mesh_request_beacon(void);
+
+/* Action bits for mesh_request_all()'s mesh-wide flood (MESH_TYPE_TRIGGER). */
+#define MESH_TRIGGER_BEACON      0x01
+#define MESH_TRIGGER_CLAIM       0x02
+#define MESH_TRIGGER_TOPOLOGY    0x04
+
+/* Host-triggered: apply the requested MESH_TRIGGER_* action(s) (any
+ * combination) to this node, then flood the request so every other attached
+ * node applies them too -- the mesh-wide version of mesh_request_beacon() /
+ * _claim() / _topology_report(). Each node silently skips whichever bits
+ * don't apply to its own role/state, exactly as calling that action locally
+ * already would. False when `mask` is empty or this node has no address to
+ * flood under yet (and is not root). */
+bool    mesh_request_all(uint8_t mask);
+
 /* Number of addresses currently allocated by the root (diagnostics). */
 uint8_t mesh_root_alloc_count(void);
 

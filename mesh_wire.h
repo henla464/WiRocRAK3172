@@ -50,6 +50,7 @@ typedef enum {
     MESH_TYPE_TOPOLOGY,         /* rootward: { parent, count, {addr,cost}* }   */
     MESH_TYPE_ROOT_QUERY,     /* broadcast: { devid }, "who is root?", see M8 */
     MESH_TYPE_ROOT_ANNOUNCE,  /* broadcast: { devid }, a root states its id  */
+    MESH_TYPE_TRIGGER,        /* flood, attached-only: { action_mask }, host-requested beacon/claim/topology-report -- see MESH_TRIGGER_* */
     MESH_TYPE_COUNT
 } mesh_type_t;
 

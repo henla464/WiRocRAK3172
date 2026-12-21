@@ -365,6 +365,7 @@ static void mesh_send_topology(void);
 static void mesh_monitor_tick(uint32_t now);
 static void mesh_topo_notify_host(void);
 static void mesh_topo_clear_dangling_parent(uint8_t freed_addr);
+static void mesh_apply_trigger_mask(uint8_t mask);
 
 /* Defined in the M7 section below; used by the timer. */
 static void mesh_standby_tick(uint32_t now);
@@ -1755,6 +1756,19 @@ static void mesh_rx_addr_table(const mesh_header_t *h, const uint8_t *payload, u
     mesh_relay_flood_gated(h, payload, plen);
 }
 
+/* Host-requested mesh-wide beacon/claim/topology-report (see
+ * mesh_request_all()). Same audience and relay discipline as ADDR_TABLE:
+ * every attached node acts on it, a relay re-floods it, a leaf does not
+ * (nothing downstream to reach). */
+static void mesh_rx_trigger(const mesh_header_t *h, const uint8_t *payload, uint8_t plen)
+{
+    if (plen < 1) {
+        return;
+    }
+    mesh_apply_trigger_mask(payload[0]);
+    mesh_relay_flood_gated(h, payload, plen);
+}
+
 /* ======================================================================= */
 /*  M3: neighbour table, parent selection and convergecast rootward routing */
 /* ======================================================================= */
@@ -2946,6 +2960,85 @@ static void mesh_send_topology(void)
     mesh_send_frame(frame, flen);
 }
 
+/* Host-triggered: force an immediate address claim (already addressed) or
+ * join request (not yet addressed), instead of waiting for the normal
+ * event/backstop schedule -- the same thing an attach or parent change
+ * already triggers (see mesh_rx_beacon), just requested on demand. False
+ * when this node is root/standby (neither claims nor joins) or mesh is not
+ * running at all. */
+bool mesh_request_claim(void)
+{
+    if (!mesh_is_enabled() || !mesh_has_node_device_id() ||
+        mesh_is_root() || mesh_is_standby()) {
+        return false;
+    }
+    if (s_state == MESH_STATE_JOINED && mesh_get_address() != MESH_ADDR_NONE) {
+        s_claim_due = true;
+    } else if (s_state == MESH_STATE_JOINING) {
+        s_join_next_ms = 0;             /* fire on the next housekeeping tick */
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/* Host-triggered: force an immediate topology report, instead of waiting for
+ * the next attach/parent-change event or the slow backstop. False when this
+ * node is root/standby (neither sends one), has no parent yet, or mesh is
+ * not running at all. */
+bool mesh_request_topology_report(void)
+{
+    if (!mesh_is_enabled() || !mesh_has_node_device_id() ||
+        mesh_is_root() || mesh_is_standby() ||
+        s_state != MESH_STATE_JOINED || s_route.parent_addr == MESH_ADDR_NONE) {
+        return false;
+    }
+    s_topo_due = true;
+    return true;
+}
+
+/* Host-triggered: force an immediate beacon instead of waiting for the
+ * adaptive schedule, mirroring mesh_emit_beacon()'s own eligibility (root
+ * always beacons; a node needs an address and a parent) so this truthfully
+ * reports false rather than silently doing nothing. */
+bool mesh_request_beacon(void)
+{
+    if (!mesh_is_enabled() || !mesh_has_node_device_id() || mesh_is_standby()) {
+        return false;
+    }
+    if (!mesh_is_root() &&
+        (s_route.parent_addr == MESH_ADDR_NONE || mesh_get_address() == MESH_ADDR_NONE)) {
+        return false;                   /* nothing to advertise yet */
+    }
+    s_beacon_next_ms = 0;               /* fire on the next housekeeping tick */
+    return true;
+}
+
+/* Apply whichever MESH_TRIGGER_* bits in `mask` apply to this node, silently
+ * skipping ones that don't (e.g. CLAIM on a root) -- the three per-action
+ * functions above already self-guard by role/state. Shared by the
+ * originating node and every node a MESH_TYPE_TRIGGER flood reaches. */
+static void mesh_apply_trigger_mask(uint8_t mask)
+{
+    if (mask & MESH_TRIGGER_BEACON)   { (void)mesh_request_beacon(); }
+    if (mask & MESH_TRIGGER_CLAIM)    { (void)mesh_request_claim(); }
+    if (mask & MESH_TRIGGER_TOPOLOGY) { (void)mesh_request_topology_report(); }
+}
+
+bool mesh_request_all(uint8_t mask)
+{
+    uint8_t payload = mask;
+
+    if (mask == 0) {
+        return false;
+    }
+    if (!mesh_is_root() && mesh_get_address() == MESH_ADDR_NONE) {
+        return false;                   /* nothing to flood under yet */
+    }
+    mesh_apply_trigger_mask(mask);
+    return mesh_send_broadcast(MESH_TYPE_TRIGGER, MESH_DEFAULT_TTL, &payload, 1);
+}
+
 /* Node: periodic liveness **aggregate**.  A single-hop unicast to our parent
  * carrying a 2-byte subtree bitmap (bit a = "address a is alive in our
  * subtree").  We set our own bit and OR in the bitmap reported by every current
@@ -3820,7 +3913,8 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
     if (mesh_is_standby() &&
         (h.type == MESH_TYPE_BEACON ||
          h.type == MESH_TYPE_JOIN_REQ ||
-         h.type == MESH_TYPE_ADDR_TABLE)) {
+         h.type == MESH_TYPE_ADDR_TABLE ||
+         h.type == MESH_TYPE_TRIGGER)) {
         return;
     }
 
@@ -3837,6 +3931,7 @@ static void mesh_handle_rx(const uint8_t *buf, uint16_t len, int16_t rssi,
     case MESH_TYPE_TOPOLOGY:      mesh_rx_topology(&h, payload, plen);     break;
     case MESH_TYPE_ROOT_QUERY:  mesh_rx_root_query(&h, payload, plen);    break;
     case MESH_TYPE_ROOT_ANNOUNCE: mesh_rx_root_announce(&h, payload, plen);break;
+    case MESH_TYPE_TRIGGER:       mesh_rx_trigger(&h, payload, plen);      break;
     default:                                                               break;
     }
 }

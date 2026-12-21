@@ -443,8 +443,9 @@ header is **not** repeated in the payload (header-field reuse).
 | 9 | `TOPOLOGY` | 5 + K | rootward unicast (`dst` = parent) | `parent[1]\|count[1]\|{addr<<4\|cost}*` (K neighbours, 1 byte each -- address and cost each fit a nibble) | The reporting node's view of the graph: its current parent and the neighbours it hears, each with its link cost. **Event-driven** -- attach, re-parent, and any change to the *membership* of the neighbour set (a link appearing or a neighbour being evicted, but **not** a same-neighbour cost drift, which every periodic report nudges with SNR) -- plus a slow backstop; **best-effort** (the backstop recovers a loss). Every node on its rootward path absorbs it, so the root node sees the whole network and a relay node sees its own subtree; a relay node also forwards it one hop rootward. Read the local view with `ATC+MESHTOPO?`. |
 | 10 | `ROOT_QUERY` | 9 | broadcast (single hop, not relayed) | `devid[6]`; `src` = 1 | A (re)booting root asks "is another root already here?" -- see **Root conflict** below. |
 | 11 | `ROOT_ANNOUNCE` | 9 | broadcast (single hop, not relayed) | `devid[6]`; `src` = 1 | A root stating its identity so two roots can compare device ids and the junior one stand down. |
+| 12 | `TRIGGER` | 4 | flooded (relayed by relay nodes only) | `action_mask[1]` (bit 0 = beacon, bit 1 = claim/join, bit 2 = topology report; any combination) | Host-requested mesh-wide beacon/claim/topology-report, via `ATC+MESHBEACON`/`MESHCLAIM`/`MESHTOPOSEND` with `=meshwide`. Every node that receives it applies whichever bits apply to its own role/state (the same thing calling that command locally already does, silently skipping what doesn't apply) and, if it is a relay, re-floods it -- same audience and relay discipline as `ADDR_TABLE`. |
 
-All sizes include the fixed 3-byte header. The control types (0, 1, 2, 3, 6, 7, 8, 10, 11) have
+All sizes include the fixed 3-byte header. The control types (0, 1, 2, 3, 6, 7, 8, 10, 11, 12) have
 a fixed length; the two data types (4, 5) are `3 + N`, where `N` is the verbatim
 WiRoc payload (WiRoc punch payloads are typically 15 or 27 bytes, giving 18 or 30
 bytes on air), and `TOPOLOGY` (9) is `5 + K` for `K` neighbours (address and
@@ -452,7 +453,7 @@ cost share one byte each). A frame cannot
 exceed `MESH_MAX_FRAME` = 64 bytes, so `N` <= 61 for
 data frames (and the control payloads above are well within that).
 
-`MESH_TYPE_COUNT` (= 12) is not a wire value: the 4-bit field encodes only `0`-`11`,
+`MESH_TYPE_COUNT` (= 13) is not a wire value: the 4-bit field encodes only `0`-`12`,
 so it is used as the "invalid / out of range" bound when validating a frame.
 
 ## Join / address assignment
