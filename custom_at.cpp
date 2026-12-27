@@ -18,6 +18,7 @@
 
 int status_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int features_handler(SERIAL_PORT port, char *cmd, stParam *param);
+int fwversion_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int send_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int config_handler(SERIAL_PORT port, char *cmd, stParam *param);
 int config_handler_legacy(SERIAL_PORT port, char *cmd, stParam *param);
@@ -82,6 +83,10 @@ bool init_status_at(void)
 	ok &= api.system.atMode.add((char *)"FEATURES",
 								 (char *)"Get firmware capabilities. Usage: ATC+FEATURES=?",
 								 (char *)"FEATURES", features_handler,
+								 RAK_ATCMD_PERM_READ);
+	ok &= api.system.atMode.add((char *)"FWVERSION",
+								 (char *)"Get this WiRocRAK3172 build's own firmware version (distinct from the RUI3 SDK version ATC+STATUS reports). Usage: ATC+FWVERSION=?",
+								 (char *)"FWVERSION", fwversion_handler,
 								 RAK_ATCMD_PERM_READ);
 	return ok;
 }
@@ -258,6 +263,24 @@ int features_handler(SERIAL_PORT port, char *cmd, stParam *param)
 	if ((param->argc == 1 && !strcmp(param->argv[0], "?")) || param->argc == 0)
 	{
 		atcmd_printf("%s=1:1:1:1", cmd);
+		return AT_NO_STATUS;
+	}
+	return AT_PARAM_ERROR;
+}
+
+/**
+ * @brief Report this WiRocRAK3172 build's own firmware version (WIROC_FW_VERSION,
+ *        app.h), bumped on any change to this firmware at all, not just a
+ *        host-visible one. Distinct from api.system.firmwareVer.get() (the
+ *        underlying RUI3 SDK/base build, reported by ATC+STATUS), which does
+ *        not change when this repo's own firmware does.
+ *        Usage: ATC+FWVERSION=?
+ */
+int fwversion_handler(SERIAL_PORT port, char *cmd, stParam *param)
+{
+	if ((param->argc == 1 && !strcmp(param->argv[0], "?")) || param->argc == 0)
+	{
+		atcmd_printf("%s=%d", cmd, WIROC_FW_VERSION);
 		return AT_NO_STATUS;
 	}
 	return AT_PARAM_ERROR;
