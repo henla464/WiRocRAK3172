@@ -31,8 +31,9 @@ static void put(mesh_route_neighbor_t n[NEIGH_MAX], int i, uint8_t addr,
     n[i].rssi      = -100;
     n[i].cost      = cost;
     n[i].hops      = hops;
-    n[i].link_cost = mesh_route_link_cost(snr_x10, 7);
-    n[i].last_ms   = 0;
+    n[i].link_cost    = mesh_route_link_cost(snr_x10, 7);
+    n[i].reverse_cost = MESH_ROUTE_REVERSE_UNKNOWN;
+    n[i].last_ms      = 0;
 }
 
 int main(void)
@@ -168,6 +169,34 @@ int main(void)
     cur.parent_addr = MESH_ADDR_NONE;
     mesh_route_select(n, NEIGH_MAX, &cur, 9, MESH_PARENT_HYSTERESIS, &out);
     CHECK(out.parent_addr == 4);
+
+    /* --- effective cost: a known-bad reverse cost overrides an excellent
+     * forward one, and can flip the actual parent pick -- not just the
+     * reported number. A: forward cost0 (great) but reverse_cost6 (bad) ->
+     * effective 6, total 6+1+0=7. B: forward cost3, reverse unknown ->
+     * effective 3, total 3+1+0=4. B must win despite A's better forward
+     * SNR, because A's own uplink to it would be the one that actually
+     * matters and is reported poor. -------------------------------------- */
+    std::memset(n, 0, sizeof(n));
+    put(n, 0, 3, 80, 0, 1);     /* forward cost0 */
+    n[0].reverse_cost = 6;      /* but a bad reverse cost */
+    put(n, 1, 4, -31, 0, 1);    /* forward cost3, reverse unknown */
+    cur.parent_addr = MESH_ADDR_NONE;
+    mesh_route_select(n, NEIGH_MAX, &cur, 9, MESH_PARENT_HYSTERESIS, &out);
+    CHECK(out.parent_addr == 4);
+    CHECK(out.self_cost == 4);
+
+    /* --- effective cost is the *worse* of the two directions, not simply
+     * "prefer reverse": a good reverse cost must not mask a poor forward
+     * one. Forward cost5 (poor), reverse_cost0 (great) -> effective must
+     * stay 5, not drop to 0. ----------------------------------------------- */
+    std::memset(n, 0, sizeof(n));
+    put(n, 0, 3, -51, 0, 1);    /* forward cost5 */
+    n[0].reverse_cost = 0;      /* excellent reverse -- must not win out */
+    cur.parent_addr = MESH_ADDR_NONE;
+    mesh_route_select(n, NEIGH_MAX, &cur, 9, MESH_PARENT_HYSTERESIS, &out);
+    CHECK(out.parent_addr == 3);
+    CHECK(out.self_cost == 6);  /* 5 + 1 + 0, not 0 + 1 + 0 */
 
     /* --- a neighbour already at the hop limit is not a usable parent ----- */
     std::memset(n, 0, sizeof(n));

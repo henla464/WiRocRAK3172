@@ -15,7 +15,7 @@
  * for a host to just always know which exact build it is talking to, rather
  * than trying to track which specific changes might matter to it (see the
  * ATC+MESHSTATE field-order change this was added after). */
-#define WIROC_FW_VERSION 1
+#define WIROC_FW_VERSION 2
 
 // Forward declarations
 bool init_status_at(void);

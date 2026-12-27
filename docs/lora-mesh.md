@@ -155,7 +155,7 @@ with fields:
 with one entry per known node, entries separated by `|`:
 
 ```
-ATC+MESHTOPO=<node addr>:<parent addr>:<btaddr>[:<neighbour addr>=<link cost>,...]|<node addr>:<parent addr>:<btaddr>[:...]|...
+ATC+MESHTOPO=<node addr>:<parent addr>:<btaddr>:<age ms>[:<neighbour addr>=<effective cost>/<raw cost>,...]|<node addr>:<parent addr>:<btaddr>:<age ms>[:...]|...
 ```
 
 with fields:
@@ -166,7 +166,16 @@ with fields:
 * `<btaddr>` -- that node's full 48-bit device id (12 hex chars, MSB first): a node
   always resolves its own, and the **root node** resolves every address from its
   address <-> device-id map, so on any other node only its own row carries a non-zero `btaddr`.
-* trailing list -- the neighbours it hears as `<neighbour addr>=<link cost>` (omitted when none).
+* `<age ms>` -- how long ago this row was last refreshed by a claim, topology
+  report or beacon depth-match; `0` for the node's own row (always live);
+  `4294967295` (`UINT32_MAX`) for an address that is allocated but has never
+  reported in.
+* trailing list -- the neighbours this node hears, each as
+  `<neighbour addr>=<effective cost>/<raw cost>` (omitted when none).
+  `<effective cost>` is `max(link_cost, reverse_cost)` -- what is actually
+  used for routing; `<raw cost>` is this node's own one-directional
+  (forward) measurement alone, included for diagnosing asymmetric links
+  (see *Routing and the link-quality metric*).
 
 A node serves its **own** row (live from its neighbour table) once it has an
 address -- the root always does, and any other node only once it has attached
@@ -446,7 +455,7 @@ header is **not** repeated in the payload (header-field reuse).
 | 6 | `LINK_ACK` | 4 | single hop, never relayed (`dst` = the acked origin, used as the match key) | `acked_seq[1]`; **acked origin in header `dst`** | Explicit per-hop ACK, emitted only by the **target** of a `DATA_NODEWARD`, since that node has no next hop whose forward it could overhear. (The root never LINK_ACKs a rootward frame it terminates: the relay's rootward pending is instead retired by the application-layer ACK.) It names the origin of the frame it acks in the header `dst` -- which is what the origin's pending is keyed to. It is skipped for a frame that crossed no relay (**a direct child of the root node**, the only frame that arrives at the full TTL): that single hop is confirmed by the application-layer ACK instead. Relay nodes use the implicit ACK. |
 | 7 | `ADDR_CLAIM` | 10 | rootward unicast (flood fallback) | `devid[6]\|parent[1]`; **own address already in header `src`** | A node (re)announces its flash-stored address and binds it to its node device id, so a restarted root node can rebuild its RAM-only table; the trailing byte reports its **current parent** (`0`=none), so a claim doubles as a parent report for the topology map. **Event-driven** -- sent on a new boot epoch, on boot, on re-attach, on a parent change, and when the depth >= 2 liveness watchdog sees our parent stop covering us -- and re-sent every `MESH_ALIVE_INTERVAL_MS` as a backstop while it has a parent. Rootward hop-by-hop toward the parent; a node with no route yet -- or a relay node that has lost its own parent -- floods it instead, and repeats that flood from `MESH_JOIN_INTERVAL_MAX_MS`, doubling up to `MESH_RECLAIM_MAX_MS`, until a parent is back. |
 | 8 | `ADDR_ALIVE` | 5 | single hop to the parent (absorbed, never forwarded) | `subtree_bitmap[2]` (16-bit; bit `a` = "address `a` is alive in my subtree") | Periodic liveness **aggregate**, so the root node does not evict a deep idle node (whose beacon is link-local and never reaches it). Each node sets its own bit and ORs in the bitmap last reported by each of its children, so **one frame covers a whole subtree**; the parent absorbs the frame it receives into that stored state and never relays the frame itself onward -- the bits instead ride further up only inside the parent's own next periodic aggregate -- so the union of the root node's direct children's bitmaps covers every non-root node each round. **Only a relay node sends one** (a leaf is covered by its parent from its beacon); the root node refreshes last-heard for **every** set bit. Sent while the node holds a parent. |
-| 9 | `TOPOLOGY` | 5 + K | rootward unicast (`dst` = parent) | `parent[1]\|count[1]\|{addr<<4\|cost}*` (K neighbours, 1 byte each -- address and cost each fit a nibble) | The reporting node's view of the graph: its current parent and the neighbours it hears, each with its link cost. **Event-driven** -- attach, re-parent, and any change to the *membership* of the neighbour set (a link appearing or a neighbour being evicted, but **not** a same-neighbour cost drift, which every periodic report nudges with SNR) -- plus a slow backstop; **best-effort** (the backstop recovers a loss). Every node on its rootward path absorbs it, so the root node sees the whole network and a relay node sees its own subtree; a relay node also forwards it one hop rootward. Read the local view with `ATC+MESHTOPO?`. |
+| 9 | `TOPOLOGY` | 2 + ceil(3K/2) | rootward unicast (`dst` = parent) | `parent[1]\|count[1]\|{addr, raw cost, effective cost}*` (K neighbours, 3 nibbles each -- 1.5 bytes, not byte-aligned per entry; see `mesh_topo_pack_entry()`) | The reporting node's view of the graph: its current parent and the neighbours it hears, each with two costs -- its own raw (forward-only) measurement, and the effective cost (worse of forward/reverse) it actually routes on. A node not on this report's path overhears it anyway (LoRa is a shared medium) and, if its own address appears in the list, reads the raw figure as the reverse-direction cost for its link to the reporter (see *Routing and the link-quality metric*, "Bidirectional cost"). **Event-driven** -- attach, re-parent, and any change to the *membership* of the neighbour set (a link appearing or a neighbour being evicted, but **not** a same-neighbour cost drift, which every periodic report nudges with SNR) -- plus a slow backstop; **best-effort** (the backstop recovers a loss). Every node on its rootward path absorbs it, so the root node sees the whole network and a relay node sees its own subtree; a relay node also forwards it one hop rootward. Read the local view with `ATC+MESHTOPO?`. |
 | 10 | `ROOT_QUERY` | 9 | broadcast (single hop, not relayed) | `devid[6]`; `src` = 1 | A (re)booting root asks "is another root already here?" -- see **Root conflict** below. |
 | 11 | `ROOT_ANNOUNCE` | 9 | broadcast (single hop, not relayed) | `devid[6]`; `src` = 1 | A root stating its identity so two roots can compare device ids and the junior one stand down. |
 | 12 | `TRIGGER` | 4 | flooded (relayed by relay nodes only) | `action_mask[1]` (bit 0 = beacon, bit 1 = claim/join, bit 2 = topology report; any combination) | Host-requested mesh-wide beacon/claim/topology-report, via `ATC+MESHBEACON`/`MESHCLAIM`/`MESHTOPOSEND` with `=meshwide`. Every node that receives it applies whichever bits apply to its own role/state (the same thing calling that command locally already does, silently skipping what doesn't apply) and, if it is a relay, re-floods it -- same audience and relay discipline as `ADDR_TABLE`. |
@@ -454,8 +463,9 @@ header is **not** repeated in the payload (header-field reuse).
 All sizes include the fixed 3-byte header. The control types (0, 1, 2, 3, 6, 7, 8, 10, 11, 12) have
 a fixed length; the two data types (4, 5) are `3 + N`, where `N` is the verbatim
 WiRoc payload (WiRoc punch payloads are typically 15 or 27 bytes, giving 18 or 30
-bytes on air), and `TOPOLOGY` (9) is `5 + K` for `K` neighbours (address and
-cost share one byte each). A frame cannot
+bytes on air), and `TOPOLOGY` (9) is `5 + ceil(3K/2)` for `K` neighbours (each
+packed as 3 nibbles, not a whole byte -- address, raw cost, and effective cost
+all fit in 4 bits). A frame cannot
 exceed `MESH_MAX_FRAME` = 64 bytes, so `N` <= 61 for
 data frames (and the control payloads above are well within that).
 
@@ -488,11 +498,11 @@ truth for their own address via flash (see *Recovery*).
 
 All routable nodes -- the root node, and any node holding both an address and a
 parent -- emit a **beacon** advertising
-`path cost = link_cost(self,parent) + 1 + parent.path_cost` (the `+1` is a flat
+`path cost = effective_cost(self,parent) + 1 + parent.path_cost` (the `+1` is a flat
 per-hop charge on top of the link's own SNR-based cost, so a path is never free
 just because every link on it is excellent) and their hop-count (a
 leaf node advertises at a reduced rate -- see "Adaptive beacon" below). A
-node picks as parent the neighbour minimising `link_cost + 1 + n.path_cost`. A
+node picks as parent the neighbour minimising `effective_cost + 1 + n.path_cost`. A
 neighbour already at the hop limit is never a candidate: attaching to it would put
 this node past the limit, where its rootward frames could no longer reach the root.
 
@@ -505,8 +515,7 @@ still following a genuine change within a few samples. A sample is **any decoded
 frame from that peer, not only its beacons**: beacons back off to 90 s (270 s for a
 leaf), which is far too slow for the metric to follow a link that is moved while
 traffic flows, and a data frame measures the same link. Only an already-tracked
-neighbour is refreshed -- a data frame never creates a parent candidate -- and a
-child's traffic measures the reverse direction, which the coarse cost bands absorb.
+neighbour is refreshed -- a data frame never creates a parent candidate.
 One exception keeps the window from becoming a lag: if a sample arrives more than 4x
 later than the peer's own beacon pace (it moved, or was off the air), the history
 describes a different link and the sample **reseeds** the average instead of
@@ -568,6 +577,42 @@ eviction -- the neighbour's `link_cost` is also clamped to the worst band: silen
 is bad news rather than neutral, and a cost that was last sampled from an actually
 received frame otherwise stays frozen at its last-known-good value right up to the
 eviction cliff.
+
+**Bidirectional cost.** Everything above is `link_cost`: the SNR *this* node
+measures hearing a neighbour -- one direction only. A LoRa link can be
+asymmetric, so a neighbour that sounds excellent can still have a poor
+reverse link, meaning this node's own uplink traffic to it (claims, rootward
+data) struggles even though nothing in what it hears would suggest that.
+Getting the reverse figure before ever attaching to a candidate would need a
+new probe/handshake -- not done, since it adds wire traffic and latency to
+every attach for what is likely a smaller effect than ordinary distance/
+multipath asymmetry, which `link_cost` already captures reasonably well.
+Instead, real reverse-direction data is read for free out of something
+already on the air: every node's own `TOPOLOGY` report already lists the
+cost it measured for each of its neighbours -- exactly the reverse-direction
+figure a listener needs for its link to that reporter. `TOPOLOGY` is a
+mesh-logical unicast (`dst` = the reporter's own parent), but LoRa is a
+shared medium, so anyone in range physically hears it regardless of `dst`;
+a node that is not on that report's path reads it anyway, purely to check
+whether its own address appears in the reported neighbour list, and if so
+records the cost reported there as that neighbour's `reverse_cost`.
+**`effective_cost = max(link_cost, reverse_cost)`** (reverse unknown until a
+report has been overheard) is what actually feeds the `path cost` formula
+above and every parent-selection decision -- a link is only as good as its
+weaker direction. `reverse_cost` needs no staleness logic of its own: it
+lives on the same neighbour-table entry the ordinary staleness sweep already
+clears wholesale once that neighbour itself goes stale.
+
+Each `TOPOLOGY` entry therefore carries **two** costs per neighbour, not
+one: the reporter's raw, one-directional measurement (what an overhearing
+node must read as *its own* reverse cost) and the reporter's own effective
+cost (for diagnostics -- what it is actually using for its own routing).
+Carrying only the effective figure would be wrong, not just less useful: an
+overhearing node extracting "the reverse cost this reporter measured for
+me" would then be reading a value already blended with whatever *that*
+reporter itself learned from someone else's report, conflating two
+unrelated link pairs. `ATC+MESHTOPO` surfaces both for every row as
+`addr=<effective>/<raw>` (see `ATC+MESHTOPO` under *Enabling* above).
 
 ### Rootward
 
@@ -1035,17 +1080,26 @@ the root's view of a node's links lagged by up to a whole backstop period, which
 made the map actively misleading rather than merely late: a node could show a
 neighbour its own row had been carrying for minutes.
 
-Both report types are hop-by-hop **unicasts along the tree**, so each one is
-absorbed by every node on the reporter's rootward path -- the reporter's parent,
-grandparent, and so on up to the root node -- and by no one else. It follows
-that **each node sees the part of the tree it is on the path for**: its own row
-(live) plus a row for every **descendant** (whose reports pass through it). The
-**root node**, being the root, is on every report's path and so covers the whole
-network. Read the local view with `ATC+MESHTOPO?` on any node.
+Both report types are hop-by-hop **unicasts along the tree**, so each is
+**absorbed into the map** only by a node on the reporter's rootward path --
+the reporter's parent, grandparent, and so on up to the root node. It
+follows that **each node's map covers the part of the tree it is on the
+path for**: its own row (live) plus a row for every **descendant** (whose
+reports pass through it). The **root node**, being the root, is on every
+report's path and so covers the whole network. Read the local view with
+`ATC+MESHTOPO?` on any node.
 
-The map is a **diagnostic**: links are measured one-way and are noisy/asymmetric,
-and the reports are best-effort (a missed report is recovered by the backstop).
-Nothing in the routing path depends on it.
+`TOPOLOGY` specifically is also *read*, though not absorbed into the map,
+by anyone else in range: LoRa is a shared medium, so a node off the
+reporter's path physically hears the same transmission and checks it for
+its own address, using a hit there as the reverse-direction cost for its
+own link to the reporter -- see *Routing and the link-quality metric*,
+"Bidirectional cost". That reverse cost **does** feed real routing
+decisions (`effective_cost = max(link_cost, reverse_cost)`, used for parent
+selection) -- the map itself remains a best-effort diagnostic (a missed
+report is recovered by the backstop, and nothing in the routing path
+depends on the *map* being complete), but the cost figures behind it are no
+longer purely diagnostic once a reverse measurement exists.
 
 ## Standby root
 
@@ -1719,12 +1773,20 @@ mesh can **never fill the air** -- a relay must finish receiving before it can t
   reported it -- e.g. a relay node that just rebooted and has not heard a silent leaf
   child re-claim -- is unreachable by a nodeward frame until the next aggregate or
   re-join; the application-layer ACK / retry is the backstop.
-* The topology map is **diagnostic only** and, on a non-root node, **partial**: a
-  node learns its own row plus its descendants' rows (the reports it forwards
-  rootward), while the root node -- being on every report's path -- sees the whole
-  graph. It is built from best-effort reports, its links are measured one-way (each
-  node reports what *it* hears, so the graph is directed and may be asymmetric), and
-  only a node's own row is live -- every other row is as fresh as that node's last
-  report (until `MESH_TOPO_HOLD_MS`). Nothing in the routing path depends on it.
+* The topology **map itself** is **diagnostic only** and, on a non-root node,
+  **partial**: a node learns its own row plus its descendants' rows (the
+  reports it forwards rootward), while the root node -- being on every
+  report's path -- sees the whole graph. It is built from best-effort
+  reports, each link is reported from one measuring side at a time (so the
+  graph is directed), and only a node's own row is live -- every other row
+  is as fresh as that node's last report (until `MESH_TOPO_HOLD_MS`).
+  Nothing in the routing path depends on the *map* being complete or
+  current. The underlying costs are a different matter, though: a node
+  overhearing a nearby `TOPOLOGY` report (whether or not it is on that
+  report's path) does feed the reverse-direction figure it carries into its
+  own `effective_cost` for that link, which *does* drive parent selection
+  (see *Routing and the link-quality metric*, "Bidirectional cost") -- it is
+  specifically the stored, displayed map that stays a side effect, not the
+  routing-relevant data itself.
 * Mesh and P2P mode must not share a channel at the same time (mode is exclusive,
   and no magic byte distinguishes the two framings).

@@ -48,6 +48,15 @@ uint8_t mesh_route_link_cost(int16_t snr_x10, uint8_t sf)
     return MESH_LINK_COST_WORST;                   /* below 0.5 dB margin: avoid */
 }
 
+uint8_t mesh_route_effective_cost(const mesh_route_neighbor_t *c)
+{
+    if (c->reverse_cost != MESH_ROUTE_REVERSE_UNKNOWN &&
+        c->reverse_cost > c->link_cost) {
+        return c->reverse_cost;
+    }
+    return c->link_cost;
+}
+
 static void mesh_route_clear(mesh_route_t *r)
 {
     r->parent_addr = MESH_ADDR_NONE;
@@ -82,11 +91,12 @@ void mesh_route_select(const mesh_route_neighbor_t *n, uint8_t count,
         if (!mesh_parent_eligible(c, self_addr)) {
             continue;
         }
-        /* +1 per hop: this link's own contribution to the path is its SNR
-         * cost plus a flat hop charge, on top of whatever the neighbour
-         * itself already advertises (which already carries one +1 for each
-         * of its own hops to the root). */
-        total = (uint8_t)(c->link_cost + 1 + c->cost);
+        /* +1 per hop: this link's own contribution to the path is its
+         * effective cost (worse of forward/reverse, see
+         * mesh_route_effective_cost()) plus a flat hop charge, on top of
+         * whatever the neighbour itself already advertises (which already
+         * carries one +1 for each of its own hops to the root). */
+        total = (uint8_t)(mesh_route_effective_cost(c) + 1 + c->cost);
         if (best == NULL ||
             total < best_total ||
             (total == best_total && c->hops < best->hops) ||
@@ -109,7 +119,7 @@ void mesh_route_select(const mesh_route_neighbor_t *n, uint8_t count,
                 /* An ineligible current parent is left at 0xFF so the
                  * hysteresis below cannot keep us attached to it. */
                 if (mesh_parent_eligible(&n[i], self_addr)) {
-                    cur_total = (uint8_t)(n[i].link_cost + 1 + n[i].cost);
+                    cur_total = (uint8_t)(mesh_route_effective_cost(&n[i]) + 1 + n[i].cost);
                     cur_n     = &n[i];
                 }
                 break;
@@ -132,6 +142,6 @@ void mesh_route_select(const mesh_route_neighbor_t *n, uint8_t count,
 
     out->parent_addr = best->addr;
     out->parent_cost = best->cost;
-    out->self_cost   = (uint8_t)(best->link_cost + 1 + best->cost);
+    out->self_cost   = (uint8_t)(mesh_route_effective_cost(best) + 1 + best->cost);
     out->self_hops   = (uint8_t)(best->hops + 1);   /* <= the hop limit, by eligibility */
 }

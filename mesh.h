@@ -323,16 +323,28 @@ uint32_t mesh_get_link_ack_timeout_ms(void);
 #define MESH_TOPO_FORCE_NOTIFY_MS  20000 /* IRQ on every TOPOLOGY after a mesh-wide trigger, sent or received */
 #define MESH_TOPO_MAX_NEIGH     MESH_NEIGHBOR_MAX
 
+/* Bytes a TOPOLOGY payload's neighbour-list portion occupies for `n`
+ * entries, each packed as 3 nibbles (addr, raw cost, effective cost) --
+ * see mesh_topo_pack_entry()/mesh_topo_unpack_entry() in mesh.cpp, the only
+ * place the 1.5-byte-per-entry layout itself is defined. Usable at compile
+ * time (array sizing) and wrapped by the runtime mesh_topo_entry_bytes()
+ * for a variable count, so there is exactly one formula. */
+#define MESH_TOPO_ENTRY_BYTES(n)   (((n) * 3 + 1) / 2)
+
 /* One row of the topology map: a node, its reported parent, the neighbours
- * it reported hearing with their link costs (0 = none), and how long ago
- * this row was last refreshed (0 for our own row, always live; UINT32_MAX
- * when the address is merely allocated and has never reported in at all). */
+ * it reported hearing with their link costs (0 = none) -- both the raw cost
+ * (that neighbour's own forward measurement) and the effective cost
+ * (worse of forward/reverse, what is actually used for routing; see
+ * mesh_route_effective_cost()) -- and how long ago this row was last
+ * refreshed (0 for our own row, always live; UINT32_MAX when the address is
+ * merely allocated and has never reported in at all). */
 typedef struct {
     uint8_t  addr;
     uint8_t  parent;
     uint8_t  count;
     uint8_t  neighbor[MESH_TOPO_MAX_NEIGH + 1];  /* +1: parent may not be listed */
-    uint8_t  cost[MESH_TOPO_MAX_NEIGH + 1];
+    uint8_t  cost[MESH_TOPO_MAX_NEIGH + 1];      /* effective */
+    uint8_t  raw_cost[MESH_TOPO_MAX_NEIGH + 1];  /* raw (forward-only)        */
     uint32_t age_ms;
 } mesh_topo_row_t;
 
@@ -360,7 +372,7 @@ typedef struct {
     uint8_t  src;
     uint8_t  plen;
     uint8_t  count;
-    uint8_t  payload[2 + MESH_TOPO_MAX_NEIGH];
+    uint8_t  payload[2 + MESH_TOPO_ENTRY_BYTES(MESH_TOPO_MAX_NEIGH)];
     uint8_t  payload_len;
     int16_t  rssi;
     int8_t   snr;

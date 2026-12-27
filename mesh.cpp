@@ -306,7 +306,8 @@ static uint8_t  s_cover[MESH_ADDR_MAX + 1];
 static uint8_t  s_topo_parent[MESH_ADDR_MAX + 1];   /* reported parent (0=none) */
 static uint32_t s_topo_age_ms[MESH_ADDR_MAX + 1];   /* when the report arrived */
 static uint16_t s_topo_link[MESH_ADDR_MAX + 1];     /* bit b = "hears addr b"   */
-static uint8_t  s_topo_cost[MESH_ADDR_MAX + 1][MESH_ADDR_MAX + 1]; /* link cost */
+static uint8_t  s_topo_cost[MESH_ADDR_MAX + 1][MESH_ADDR_MAX + 1];     /* effective cost */
+static uint8_t  s_topo_raw_cost[MESH_ADDR_MAX + 1][MESH_ADDR_MAX + 1]; /* raw (forward-only) cost */
 
 /* Node only (M6): a topology report is pending (parent / neighbour change) and
  * the next backstop time. */
@@ -487,6 +488,7 @@ static void mesh_state_clear(void)
     memset(s_topo_age_ms, 0, sizeof(s_topo_age_ms));
     memset(s_topo_link, 0, sizeof(s_topo_link));
     memset(s_topo_cost, MESH_TOPO_NO_LINK, sizeof(s_topo_cost));
+    memset(s_topo_raw_cost, MESH_TOPO_NO_LINK, sizeof(s_topo_raw_cost));
     s_topo_due        = false;
     s_topo_next_ms    = 0;
     s_topo_force_notify_until_ms = 0;
@@ -1946,8 +1948,9 @@ bool mesh_topo_row(uint8_t index, mesh_topo_row_t *out)
                 if (s_neigh[i].addr == MESH_ADDR_NONE || s_neigh[i].addr == a) {
                     continue;
                 }
-                out->neighbor[out->count] = s_neigh[i].addr;
-                out->cost[out->count]     = s_neigh[i].link_cost;
+                out->neighbor[out->count]  = s_neigh[i].addr;
+                out->cost[out->count]      = mesh_route_effective_cost(&s_neigh[i]);
+                out->raw_cost[out->count]  = s_neigh[i].link_cost;
                 out->count++;
             }
         } else {
@@ -1980,6 +1983,7 @@ bool mesh_topo_row(uint8_t index, mesh_topo_row_t *out)
                 }
                 out->neighbor[out->count] = b;
                 out->cost[out->count]     = s_topo_cost[a][b];
+                out->raw_cost[out->count] = s_topo_raw_cost[a][b];
                 out->count++;
             }
         }
@@ -2184,6 +2188,7 @@ static void mesh_rx_beacon(const mesh_header_t *h, const uint8_t *payload, uint8
     }
     if (n->addr == MESH_ADDR_NONE) {
         n->addr = h->src;
+        n->reverse_cost = MESH_ROUTE_REVERSE_UNKNOWN;
         /* A link appearing is the most interesting thing the topology map can
          * report, and it was previously invisible to the root until the
          * MESH_TOPO_INTERVAL_MS backstop -- up to 5 minutes, which makes the
@@ -2927,12 +2932,64 @@ static void mesh_reclaim_backoff(void)
     }
 }
 
+/* TOPOLOGY payload neighbour entries are packed as a contiguous nibble
+ * stream, not byte-per-field: addr, raw cost, and effective cost are each
+ * only 4 bits, so padding every entry to a byte boundary would waste a
+ * nibble per neighbour for nothing.  Neighbour i's three fields sit at
+ * nibbles 3i/3i+1/3i+2.  This is the single place that layout is defined;
+ * every packer/parser below goes through these instead of hand-rolling
+ * nibble arithmetic of its own. */
+static void mesh_nibble_write(uint8_t *buf, uint8_t idx, uint8_t val)
+{
+    if (idx & 1) {
+        buf[idx / 2] = (uint8_t)((buf[idx / 2] & 0xF0) | (val & 0x0F));
+    } else {
+        buf[idx / 2] = (uint8_t)((val & 0x0F) << 4);   /* starts a fresh byte, zeroing its low nibble */
+    }
+}
+
+static uint8_t mesh_nibble_read(const uint8_t *buf, uint8_t idx)
+{
+    return (idx & 1) ? (uint8_t)(buf[idx / 2] & 0x0F)
+                      : (uint8_t)((buf[idx / 2] >> 4) & 0x0F);
+}
+
+/* `buf` is the neighbour-list portion of a TOPOLOGY payload (i.e. starting
+ * right after parent[1]|count[1]).  Write only in ascending `i` order. */
+static void mesh_topo_pack_entry(uint8_t *buf, uint8_t i, uint8_t addr,
+                                 uint8_t raw, uint8_t eff)
+{
+    mesh_nibble_write(buf, (uint8_t)(3 * i),     addr);
+    mesh_nibble_write(buf, (uint8_t)(3 * i + 1), raw);
+    mesh_nibble_write(buf, (uint8_t)(3 * i + 2), eff);
+}
+
+static void mesh_topo_unpack_entry(const uint8_t *buf, uint8_t i, uint8_t *addr,
+                                   uint8_t *raw, uint8_t *eff)
+{
+    *addr = mesh_nibble_read(buf, (uint8_t)(3 * i));
+    *raw  = mesh_nibble_read(buf, (uint8_t)(3 * i + 1));
+    *eff  = mesh_nibble_read(buf, (uint8_t)(3 * i + 2));
+}
+
+/* Bytes the neighbour-list portion occupies for `count` entries -- wraps
+ * the same MESH_TOPO_ENTRY_BYTES() macro mesh.h uses for compile-time
+ * array sizing, so there is exactly one formula either way. */
+static uint8_t mesh_topo_entry_bytes(uint8_t count)
+{
+    return (uint8_t)MESH_TOPO_ENTRY_BYTES(count);
+}
+
 /* Node: topology report.  Rootward (to the root) it carries our current
  * parent and every neighbour we hear, with its link cost, so the root can
- * assemble the whole node/link graph.  The header `src` is our address, so the
- * payload is `parent(1) | count(1) | {addr<<4|cost}*` -- address (0..15) and
- * cost (0..6, or MESH_LINK_COST_WORST=9) each fit a nibble, so one byte carries both,
- * the same packing the 3-byte header already uses for its own fields.  The
+ * assemble the whole node/link graph.  The header `src` is our address, so
+ * the payload is `parent(1) | count(1) | {addr, raw cost, effective cost}*`
+ * (see mesh_topo_pack_entry()) -- raw is our own forward-only measurement,
+ * effective is the worse of forward/reverse (mesh_route_effective_cost()),
+ * i.e. what we actually use for routing; a listener overhearing this report
+ * reads the raw figure as the reverse-direction cost for *its* link to us
+ * (see mesh_note_reverse_cost()), so reporting the already-blended
+ * effective value there would conflate two different link pairs.  The
  * count rides inside the (CRC'd) payload, not in the receive length, so a
  * corrupted receive length cannot inflate it.  Event-driven (attach, parent
  * change) plus a slow backstop; sent only once we hold a parent, so it is an
@@ -2941,9 +2998,9 @@ static void mesh_reclaim_backoff(void)
 static void mesh_send_topology(void)
 {
     uint8_t frame[MESH_MAX_FRAME];
-    uint8_t payload[2 + MESH_NEIGHBOR_MAX];
+    uint8_t payload[2 + MESH_TOPO_ENTRY_BYTES(MESH_NEIGHBOR_MAX)];
     uint8_t flen;
-    uint8_t plen = 2;
+    uint8_t count = 0;
     uint8_t seq;
 
     s_topo_next_ms = millis() + MESH_TOPO_INTERVAL_MS;
@@ -2955,19 +3012,21 @@ static void mesh_send_topology(void)
         return;                         /* no route yet: the claim flood covers us */
     }
     payload[0] = s_route.parent_addr;
-    payload[1] = 0;                      /* neighbour count, filled below */
     for (uint8_t i = 0; i < MESH_NEIGHBOR_MAX; i++) {
         if (s_neigh[i].addr == MESH_ADDR_NONE || s_neigh[i].addr == mesh_get_address()) {
             continue;
         }
-        payload[plen++] = (uint8_t)((s_neigh[i].addr << 4) | (s_neigh[i].link_cost & 0x0F));
-        payload[1]++;
+        mesh_topo_pack_entry(payload + 2, count, s_neigh[i].addr,
+                             s_neigh[i].link_cost,
+                             mesh_route_effective_cost(&s_neigh[i]));
+        count++;
     }
+    payload[1] = count;
     seq = s_bcast_seq;
     s_bcast_seq = (uint8_t)((s_bcast_seq + 1) & 0x1F);
     flen = mesh_build_frame(frame, MESH_TYPE_TOPOLOGY, mesh_get_address(),
                             s_route.parent_addr, MESH_DEFAULT_TTL, seq,
-                            payload, plen);
+                            payload, (uint8_t)(2 + mesh_topo_entry_bytes(count)));
     mesh_send_frame(frame, flen);
 }
 
@@ -3233,12 +3292,15 @@ static void mesh_topo_diag_capture(uint8_t src, const uint8_t *payload,
 {
     uint8_t cnt = (plen >= 2) ? payload[1] : 0;
     bool    bad = (plen < 2) || (cnt > MESH_TOPO_MAX_NEIGH) ||
-                  (plen != (uint8_t)(2 + cnt));
+                  (plen != (uint8_t)(2 + mesh_topo_entry_bytes(cnt)));
 
     if (!bad) {
         for (uint8_t i = 0; i < cnt; i++) {
-            uint8_t c = payload[2 + i] & 0x0F;
-            if (!mesh_topo_cost_valid(c)) {
+            uint8_t a, raw, eff;
+
+            mesh_topo_unpack_entry(payload + 2, i, &a, &raw, &eff);
+            (void)a;
+            if (!mesh_topo_cost_valid(raw) || !mesh_topo_cost_valid(eff)) {
                 bad = true;
                 break;
             }
@@ -3289,6 +3351,7 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     uint8_t  n;
     uint16_t old_link;
     uint8_t  old_cost[MESH_ADDR_MAX + 1];
+    uint8_t  old_raw_cost[MESH_ADDR_MAX + 1];
 
     mesh_topo_diag_capture(src, payload, plen);
     if (src < MESH_FIRST_NONROOT_ADDR || src > MESH_ADDR_MAX || plen < 2) {
@@ -3297,8 +3360,10 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     mesh_topo_note_parent(src, payload[0]);
     old_link = s_topo_link[src];
     memcpy(old_cost, s_topo_cost[src], sizeof(old_cost));
+    memcpy(old_raw_cost, s_topo_raw_cost[src], sizeof(old_raw_cost));
     s_topo_link[src] = 0;
     memset(s_topo_cost[src], MESH_TOPO_NO_LINK, sizeof(s_topo_cost[src]));
+    memset(s_topo_raw_cost[src], MESH_TOPO_NO_LINK, sizeof(s_topo_raw_cost[src]));
 
     /* The neighbour count rides inside the (CRC'd) payload, not in the receive
      * length: an over-reported receive length would otherwise inflate n and
@@ -3308,12 +3373,13 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
     if (n > MESH_TOPO_MAX_NEIGH) {
         n = MESH_TOPO_MAX_NEIGH;
     }
-    if (n > (uint8_t)(plen - 2)) {
-        n = (uint8_t)(plen - 2);
+    while (n > 0 && mesh_topo_entry_bytes(n) > (uint8_t)(plen - 2)) {
+        n--;
     }
     for (uint8_t i = 0; i < n; i++) {
-        uint8_t a = (uint8_t)((payload[2 + i] >> 4) & MESH_ADDR_MASK);
-        uint8_t c = (uint8_t)(payload[2 + i] & 0x0F);
+        uint8_t a, raw, eff;
+
+        mesh_topo_unpack_entry(payload + 2, i, &a, &raw, &eff);
 
         /* Bounded by MESH_ROOT_ADDR, not MESH_FIRST_NONROOT_ADDR: that one is
          * the lowest *allocatable* address, which is the right bound for the
@@ -3324,14 +3390,15 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
          * not the sender's.  break rather than continue: the corruption is
          * trailing, so the first impossible cost marks the end of the
          * trustworthy list; skipping would admit the pairs after it. */
-        if (!mesh_topo_cost_valid(c)) {
+        if (!mesh_topo_cost_valid(raw) || !mesh_topo_cost_valid(eff)) {
             break;
         }
         if (a < MESH_ROOT_ADDR || a > MESH_ADDR_MAX || a == src) {
             continue;
         }
-        s_topo_link[src]   |= (uint16_t)(1u << a);
-        s_topo_cost[src][a] = c;
+        s_topo_link[src]       |= (uint16_t)(1u << a);
+        s_topo_cost[src][a]     = eff;
+        s_topo_raw_cost[src][a] = raw;
     }
     /* A parent is by definition a neighbour: make sure the tree edge shows up
      * even if the neighbour list was truncated.  Same bound as above, so a
@@ -3345,19 +3412,60 @@ static void mesh_apply_topology(uint8_t src, const uint8_t *payload, uint8_t ple
         s_topo_parent[src] <= MESH_ADDR_MAX) {
         s_topo_link[src] |= (uint16_t)(1u << s_topo_parent[src]);
     }
-    /* Dirty on membership change or a reported cost change -- a TOPOLOGY
-     * report is itself only sent on a membership change or a slow backstop
-     * (see mesh_rx_beacon()'s s_topo_due), never on cost drift alone, so
-     * this cannot flap on every report the way it would if costs were
-     * compared on the sender's own much more frequent per-frame samples.
-     * Also dirty, unconditionally, for MESH_TOPO_FORCE_NOTIFY_MS after a
-     * mesh-wide topology trigger (see mesh_apply_trigger_mask()) -- a host
-     * that just asked every node to report wants to see the reports actually
-     * arrive, including ones whose content happens not to have changed. */
+    /* Dirty on membership change or a reported cost change (either the
+     * effective or the raw figure -- a raw-only change is still a real,
+     * diagnostically meaningful change even when the effective value
+     * happens not to move) -- a TOPOLOGY report is itself only sent on a
+     * membership change or a slow backstop (see mesh_rx_beacon()'s
+     * s_topo_due), never on cost drift alone, so this cannot flap on every
+     * report the way it would if costs were compared on the sender's own
+     * much more frequent per-frame samples. Also dirty, unconditionally,
+     * for MESH_TOPO_FORCE_NOTIFY_MS after a mesh-wide topology trigger (see
+     * mesh_apply_trigger_mask()) -- a host that just asked every node to
+     * report wants to see the reports actually arrive, including ones whose
+     * content happens not to have changed. */
     if (s_topo_link[src] != old_link ||
         memcmp(old_cost, s_topo_cost[src], sizeof(old_cost)) != 0 ||
+        memcmp(old_raw_cost, s_topo_raw_cost[src], sizeof(old_raw_cost)) != 0 ||
         (int32_t)(millis() - s_topo_force_notify_until_ms) < 0) {
         mesh_topo_notify_host();
+    }
+}
+
+/* LoRa is a shared medium -- we heard this transmission regardless of its
+ * `dst`. If the reporter is a neighbour of ours and its report happens to
+ * mention our own address, that is the reverse-direction cost for our link
+ * to it (how well *it* hears *us*) -- real data we could not get any other
+ * way without a new round trip (see mesh_route_effective_cost()). We read
+ * the *raw* figure specifically, never the effective one: the reporter's
+ * effective cost may already be blended with reverse data of its own, and
+ * reading that back would conflate two unrelated link pairs. */
+static void mesh_note_reverse_cost(uint8_t src, const uint8_t *payload, uint8_t plen)
+{
+    mesh_route_neighbor_t *n = mesh_neighbor_find(src);
+    uint8_t count;
+
+    if (n == NULL || plen < 2) {
+        return;
+    }
+    count = payload[1];
+    if (count > MESH_TOPO_MAX_NEIGH) {
+        count = MESH_TOPO_MAX_NEIGH;
+    }
+    while (count > 0 && mesh_topo_entry_bytes(count) > (uint8_t)(plen - 2)) {
+        count--;
+    }
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t a, raw, eff;
+
+        mesh_topo_unpack_entry(payload + 2, i, &a, &raw, &eff);
+        if (!mesh_topo_cost_valid(raw) || !mesh_topo_cost_valid(eff)) {
+            break;                      /* trailing corruption -- same rule mesh_apply_topology() uses */
+        }
+        if (a == mesh_get_address()) {
+            n->reverse_cost = raw;
+            return;
+        }
     }
 }
 
@@ -3383,6 +3491,7 @@ static void mesh_rx_topology(const mesh_header_t *h, const uint8_t *payload, uin
         return;
     }
     if (!mesh_addressed_to_me(h->dst)) {
+        mesh_note_reverse_cost(h->src, payload, plen);
         return;                         /* not addressed to us (or our shadow root) */
     }
     /* We are a hop on the reporter's rootward path: absorb its row. */

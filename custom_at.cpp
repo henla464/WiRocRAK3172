@@ -539,7 +539,7 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
  *        rootward.  The root node, being the root, covers the whole network;
  *        any other node sees only the part of the tree it is on the path for.
  *        Each row is
- *        '<node addr>:<parent addr>:<btaddr>:<age ms>:<neighbour addr>=<link cost>,...'
+ *        '<node addr>:<parent addr>:<btaddr>:<age ms>:<neighbour addr>=<effective cost>/<raw cost>,...'
  *        with fields:
  *          - <node addr>    the node the row describes (your own address, or a
  *                           descendant's whose report passed through you)
@@ -551,8 +551,14 @@ int meshstate_handler(SERIAL_PORT port, char *cmd, stParam *param)
  *                           topology report or beacon depth-match; 0 for your own
  *                           row (always live); 4294967295 (UINT32_MAX) for an
  *                           address that is allocated but has never reported in
- *          - trailing list  the neighbours it hears, with their link costs
- *                           (omitted when none)
+ *          - trailing list  the neighbours this node hears, each with two costs
+ *                           (omitted when none): <effective cost> is the worse
+ *                           of the forward cost this node measures and the
+ *                           reverse cost that neighbour itself reports hearing
+ *                           from it -- what is actually used for routing (see
+ *                           mesh_route_effective_cost()); <raw cost> is this
+ *                           node's own one-directional (forward) measurement
+ *                           alone, included for diagnosing asymmetric links
  *        Successive rows are joined with '|' on one output line; a node that
  *        knows no rows prints the empty reply 'ATC+MESHTOPO='.  A row ages out
  *        after MESH_TOPO_HOLD_MS; the reports are best-effort, refreshed
@@ -587,8 +593,8 @@ int meshtopo_handler(SERIAL_PORT port, char *cmd, stParam *param)
 			first = false;
 			for (uint8_t j = 0; j < row.count; j++)
 			{
-				atcmd_printf("%s%d=%d", (j == 0) ? ":" : ",",
-							 row.neighbor[j], row.cost[j]);
+				atcmd_printf("%s%d=%d/%d", (j == 0) ? ":" : ",",
+							 row.neighbor[j], row.cost[j], row.raw_cost[j]);
 			}
 		}
 		atcmd_printf("\r\n");
