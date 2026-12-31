@@ -3483,6 +3483,11 @@ static void mesh_rx_topology(const mesh_header_t *h, const uint8_t *payload, uin
     if (h->dst == MESH_ADDR_NONE) {
         if (mesh_at_root()) {
             mesh_apply_topology(h->src, payload, plen);
+            /* Being addressed to us is not the test mesh_note_reverse_cost()
+             * uses -- it only needs src to already be a neighbour of ours
+             * (mesh_neighbor_find()), which this flooded fallback can satisfy
+             * just as well as an ordinary overheard report. */
+            mesh_note_reverse_cost(h->src, payload, plen);
             /* last_hop is whichever of our own direct children actually
              * handed us this report -- same reasoning as mesh_root_apply_claim. */
             mesh_cover_claim(h->src, h->last_hop);
@@ -3494,8 +3499,13 @@ static void mesh_rx_topology(const mesh_header_t *h, const uint8_t *payload, uin
         mesh_note_reverse_cost(h->src, payload, plen);
         return;                         /* not addressed to us (or our shadow root) */
     }
-    /* We are a hop on the reporter's rootward path: absorb its row. */
+    /* We are a hop on the reporter's rootward path: absorb its row. Also
+     * feed it through mesh_note_reverse_cost() -- being the addressee rather
+     * than a bystander doesn't change whether src's own report of hearing us
+     * is real reverse-direction data; without this, a direct child's cost to
+     * us would never refresh after it stopped being merely overheard. */
     mesh_apply_topology(h->src, payload, plen);
+    mesh_note_reverse_cost(h->src, payload, plen);
     if (mesh_at_root()) {
         mesh_cover_claim(h->src, h->last_hop);
         return;                         /* the root does not forward; a standby is silent */
